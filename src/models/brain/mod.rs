@@ -4,7 +4,7 @@ mod chat;
 mod deepseek;
 mod echo;
 pub(super) mod gemini_live;
-pub(super) mod media;
+pub(crate) mod media;
 mod ollama;
 mod openai_compat;
 mod responses;

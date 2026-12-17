@@ -137,11 +137,12 @@ fn observe(driver: &impl Driver, request: CaptureRequest) -> Result<Observation,
         let scale =
             (f64::from(w) / f64::from(frame.width())).min(f64::from(h) / f64::from(frame.height()));
         let scaled = |n| (f64::from(n) * scale).round().max(1.0) as u32;
-        image::imageops::resize(
+        let (fw, fh) = frame.dimensions();
+        crate::models::brain::media::downscale_rgba_roi(
             &frame,
-            scaled(frame.width()),
-            scaled(frame.height()),
-            image::imageops::FilterType::Triangle,
+            (0, 0, fw, fh),
+            scaled(fw).min(fw),
+            scaled(fh).min(fh),
         )
     } else {
         frame

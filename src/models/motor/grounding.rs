@@ -42,26 +42,22 @@ pub(super) async fn locate(
     }
     let frame = obs.frame.clone();
     let (url, size) = tokio::task::spawn_blocking(move || {
-        let cropped;
-        let frame = if (w, h) == frame.dimensions() {
-            &*frame
-        } else {
-            cropped = imageops::crop_imm(&*frame, x, y, w, h).to_image();
-            &cropped
-        };
-        let edge = frame.width().max(frame.height());
-        let resized;
+        let edge = w.max(h);
+        let transformed;
         let image = if edge > MAX_EDGE {
             let scale = |n| (f64::from(n) * f64::from(MAX_EDGE) / f64::from(edge)).round() as u32;
-            resized = imageops::resize(
-                frame,
-                scale(frame.width()).max(1),
-                scale(frame.height()).max(1),
-                imageops::FilterType::Triangle,
+            transformed = crate::models::brain::media::downscale_rgba_roi(
+                &frame,
+                (x, y, w, h),
+                scale(w).clamp(1, w),
+                scale(h).clamp(1, h),
             );
-            &resized
+            &transformed
+        } else if (w, h) == frame.dimensions() {
+            &*frame
         } else {
-            frame
+            transformed = imageops::crop_imm(&*frame, x, y, w, h).to_image();
+            &transformed
         };
         vision::png_url(image).map(|url| (url, image.dimensions()))
     })

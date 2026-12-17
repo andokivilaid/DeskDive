@@ -79,6 +79,129 @@ fn downsample_row_rgba_to_rgb(src_row: &[u8], spans: &[Span], dst_w: u32, out: &
     }
 }
 
+#[inline]
+fn downsample_row_rgba_to_rgba(
+    src_row: &[u8],
+    x_offset: usize,
+    spans: &[Span],
+    dst_w: u32,
+    out: &mut [u32],
+) {
+    let base = x_offset * 4;
+    for (span, dst) in spans.iter().zip(out.as_chunks_mut::<4>().0) {
+        let p0 = base + span.first * 4;
+        let w0 = span.first_w;
+        let mut r = u32::from(src_row[p0]) * w0;
+        let mut g = u32::from(src_row[p0 + 1]) * w0;
+        let mut b = u32::from(src_row[p0 + 2]) * w0;
+        let mut a = u32::from(src_row[p0 + 3]) * w0;
+
+        if span.mid_start < span.mid_end {
+            let mut mr = 0u32;
+            let mut mg = 0u32;
+            let mut mb = 0u32;
+            let mut ma = 0u32;
+            let slice = &src_row[base + span.mid_start * 4..base + span.mid_end * 4];
+            for px in slice.as_chunks::<4>().0 {
+                mr += u32::from(px[0]);
+                mg += u32::from(px[1]);
+                mb += u32::from(px[2]);
+                ma += u32::from(px[3]);
+            }
+            r += mr * dst_w;
+            g += mg * dst_w;
+            b += mb * dst_w;
+            a += ma * dst_w;
+        }
+
+        if span.last_w > 0 {
+            let pl = base + span.last * 4;
+            let wl = span.last_w;
+            r += u32::from(src_row[pl]) * wl;
+            g += u32::from(src_row[pl + 1]) * wl;
+            b += u32::from(src_row[pl + 2]) * wl;
+            a += u32::from(src_row[pl + 3]) * wl;
+        }
+
+        dst[0] = r;
+        dst[1] = g;
+        dst[2] = b;
+        dst[3] = a;
+    }
+}
+
+/// Fused ROI crop and exact-area downscale for RGBA frames (`dst_w <= roi.w`,
+/// `dst_h <= roi.h`), avoiding any intermediate cropped buffer.
+pub(crate) fn downscale_rgba_roi(
+    frame: &RgbaImage,
+    (roi_x, roi_y, roi_w, roi_h): (u32, u32, u32, u32),
+    dst_w: u32,
+    dst_h: u32,
+) -> RgbaImage {
+    debug_assert!(dst_w > 0 && dst_h > 0 && dst_w <= roi_w && dst_h <= roi_h);
+    let x_spans = area_spans(roi_w, dst_w);
+    let y_spans = area_spans(roi_h, dst_h);
+    let row_stride = frame.width() as usize * 4;
+    let raw = frame.as_raw();
+    let dst_comps = dst_w as usize * 4;
+
+    let mut hrow = vec![0u32; dst_comps];
+    let mut vacc = vec![0u64; dst_comps];
+    let mut cached_sy = usize::MAX;
+    let mut out = vec![0u8; dst_comps * dst_h as usize];
+
+    let total_w = u64::from(roi_w) * u64::from(roi_h);
+    let half = total_w / 2;
+    let use_recip = total_w < (1u64 << 28);
+    let recip = if use_recip {
+        (1u128 << 64).div_ceil(u128::from(total_w))
+    } else {
+        0
+    };
+
+    for (dy, y_span) in y_spans.iter().enumerate() {
+        vacc.fill(0);
+
+        let mut add_row = |sy: usize, wy: u64| {
+            if cached_sy != sy {
+                let start = (roi_y as usize + sy) * row_stride;
+                downsample_row_rgba_to_rgba(
+                    &raw[start..start + row_stride],
+                    roi_x as usize,
+                    &x_spans,
+                    dst_w,
+                    &mut hrow,
+                );
+                cached_sy = sy;
+            }
+            for (acc, &val) in vacc.iter_mut().zip(&hrow) {
+                *acc += u64::from(val) * wy;
+            }
+        };
+
+        add_row(y_span.first, u64::from(y_span.first_w));
+        for sy in y_span.mid_start..y_span.mid_end {
+            add_row(sy, u64::from(dst_h));
+        }
+        if y_span.last_w > 0 {
+            add_row(y_span.last, u64::from(y_span.last_w));
+        }
+
+        let dst_row = &mut out[dy * dst_comps..(dy + 1) * dst_comps];
+        if use_recip {
+            for (dst, &acc) in dst_row.iter_mut().zip(&vacc) {
+                *dst = ((u128::from(acc + half) * recip) >> 64) as u8;
+            }
+        } else {
+            for (dst, &acc) in dst_row.iter_mut().zip(&vacc) {
+                *dst = ((acc + half) / total_w) as u8;
+            }
+        }
+    }
+
+    RgbaImage::from_raw(dst_w, dst_h, out).expect("exact RGBA output dimensions")
+}
+
 /// Strip alpha from an RGBA buffer without cloning the source `RgbaImage`.
 pub(in crate::models) fn rgba_to_rgb(frame: &RgbaImage) -> Vec<u8> {
     let raw = frame.as_raw();
@@ -254,5 +377,10 @@ mod tests {
         let (same, sw, sh) = downscale_rgba_to_rgb(&img, 1024);
         assert_eq!((sw, sh), (200, 100));
         assert_eq!(same.len(), 200 * 100 * 3);
+
+        // Fused ROI crop + downscale preserves alpha and region colors.
+        let cropped = downscale_rgba_roi(&img, (100, 50, 100, 50), 50, 25);
+        assert_eq!(cropped.dimensions(), (50, 25));
+        assert!(cropped.pixels().all(|p| p.0 == [200, 200, 0, 255]));
     }
 }
