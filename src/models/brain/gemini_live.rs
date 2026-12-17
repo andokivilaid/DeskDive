@@ -15,7 +15,7 @@ use super::{
     Brain, BrainEvent, BrainInput, Ctx, Input, ModelError, Output, ProfileConfig,
     echo::EchoGate,
     media, tools,
-    transport::{Events, Socket, Transport, invalid_response, output, receive, send},
+    transport::{Events, Socket, Transport, invalid_response, output, receive, send, send_raw},
 };
 use crate::{
     control::{ResultMsg, Update},
@@ -145,11 +145,15 @@ impl Live {
                 }
                 if let Some((id, revision, result)) = ready_frame.take() {
                     let data = result?;
-                    send(
-                        &mut socket,
-                        json!({"realtimeInput":{"video":{"mimeType":"image/jpeg","data":data}}}),
-                    )
-                    .await?;
+                    const PREFIX: &str =
+                        r#"{"realtimeInput":{"video":{"mimeType":"image/jpeg","data":""#;
+                    const SUFFIX: &str = r#""}}}"#;
+                    let mut payload =
+                        String::with_capacity(PREFIX.len() + data.len() + SUFFIX.len());
+                    payload.push_str(PREFIX);
+                    payload.push_str(&data);
+                    payload.push_str(SUFFIX);
+                    send_raw(&mut socket, payload).await?;
                     next_frame = Instant::now() + Duration::from_secs(1);
                     session.scene.observation_id = Some(id);
                     session.scene.revision = revision;
@@ -264,18 +268,23 @@ fn decode_audio(data: &Value) -> Result<Pcm, ModelError> {
     if !matches!(mime, "audio/pcm;rate=24000" | "audio/pcm") {
         return Err(ModelError::Protocol("Expected 24 kHz PCM audio".into()));
     }
-    let bytes = STANDARD
-        .decode(data["data"].as_str().ok_or_else(invalid_response)?)
+    let encoded = data["data"].as_str().ok_or_else(invalid_response)?;
+    let mut bytes = Vec::with_capacity(encoded.len() / 4 * 3 + 3);
+    STANDARD
+        .decode_vec(encoded, &mut bytes)
         .map_err(|_| invalid_response())?;
     if !bytes.len().is_multiple_of(2) {
         return Err(invalid_response());
     }
-    Ok(bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|s| i16::from_le_bytes(*s))
-        .collect())
+    let mut pcm = Vec::with_capacity(bytes.len() / 2);
+    pcm.extend(
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|s| i16::from_le_bytes(*s)),
+    );
+    Ok(pcm)
 }
 
 #[derive(Default)]
@@ -301,6 +310,8 @@ struct Session {
     text_deadline: Option<Instant>,
     /// Input ended, so no tool response can arrive for a pending call.
     input_closed: bool,
+    /// Scratch buffer reused for little-endian PCM byte conversion.
+    pcm_bytes: Vec<u8>,
 }
 
 impl Session {
@@ -403,6 +414,10 @@ impl Session {
             }
             if drained {
                 self.admit_latest();
+                if !self.deferred_text.is_empty() && !self.frame_pending() && self.latest.is_none()
+                {
+                    self.send_deferred_text(socket).await?;
+                }
                 return Ok(());
             }
             tokio::task::consume_budget().await;
@@ -438,7 +453,44 @@ impl Session {
             Some(BrainInput::ToolResult { command_id, result }) => {
                 self.deferred_tools.push_back((command_id, result));
             }
-            Some(BrainInput::Text(text)) => self.defer_text(text),
+            Some(BrainInput::Text(text)) => {
+                self.defer_text(text);
+                if self.latest.is_some() && !self.frame_pending() {
+                    self.admit_latest();
+                } else {
+                    while *open && !self.frame_pending() && self.latest.is_none() {
+                        match tokio::task::unconstrained(input.next()).now_or_never() {
+                            None => break,
+                            Some(None) => {
+                                *open = false;
+                                self.input_closed = true;
+                                break;
+                            }
+                            Some(Some(BrainInput::Observation {
+                                observation,
+                                scene_revision,
+                            })) => {
+                                self.latest = Some((observation, scene_revision));
+                                self.admit_latest();
+                                break;
+                            }
+                            Some(Some(BrainInput::Text(more))) => self.defer_text(more),
+                            Some(Some(BrainInput::ToolResult { command_id, result })) => {
+                                self.deferred_tools.push_back((command_id, result));
+                                break;
+                            }
+                            Some(Some(other)) => {
+                                self.send_deferred_text(socket).await?;
+                                self.send_input(socket, other).await?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    if !self.frame_pending() && self.latest.is_none() {
+                        self.send_deferred_text(socket).await?;
+                    }
+                }
+            }
             Some(other) => self.send_after_text(socket, other).await?,
             None => {
                 self.latest = None;
@@ -454,28 +506,46 @@ impl Session {
         socket: &mut Socket,
         item: BrainInput,
     ) -> Result<(), ModelError> {
-        let value = match item {
+        match item {
             BrainInput::Observation { .. } => unreachable!("observations use the video encoder"),
-            BrainInput::Text(text) => json!({"realtimeInput":{"text":text}}),
+            BrainInput::Text(text) => {
+                send(socket, json!({"realtimeInput":{"text":text}})).await?;
+            }
             BrainInput::Audio(pcm) => {
                 if pcm.is_empty() || !self.echo.microphone(&pcm) {
                     return Ok(());
                 }
                 self.audio = true;
-                let bytes: Vec<_> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
-                json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":STANDARD.encode(bytes)}}})
+                self.pcm_bytes.clear();
+                self.pcm_bytes.reserve(pcm.len() * 2);
+                for &sample in &pcm {
+                    self.pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+                }
+                const PREFIX: &str =
+                    r#"{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":""#;
+                const SUFFIX: &str = r#""}}}"#;
+                let mut payload = String::with_capacity(
+                    PREFIX.len() + self.pcm_bytes.len().div_ceil(3) * 4 + SUFFIX.len(),
+                );
+                payload.push_str(PREFIX);
+                STANDARD.encode_string(&self.pcm_bytes, &mut payload);
+                payload.push_str(SUFFIX);
+                send_raw(socket, payload).await?;
             }
             BrainInput::ToolResult { command_id, result } => {
                 // A cancellation can cross a queued local result.
                 let Some((name, _)) = self.pending.remove(&command_id) else {
                     return Ok(());
                 };
-                json!({"toolResponse":{"functionResponses":[{
-                    "id":command_id,"name":name,"response":{"result":media::tool_result(result)}
-                }]}})
+                send(
+                    socket,
+                    json!({"toolResponse":{"functionResponses":[{
+                        "id":command_id,"name":name,"response":{"result":media::tool_result(result)}
+                    }]}}),
+                )
+                .await?;
             }
-        };
-        send(socket, value).await?;
+        }
         self.awaiting_turn = true;
         Ok(())
     }

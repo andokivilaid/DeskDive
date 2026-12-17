@@ -3229,3 +3229,27 @@ async fn gemini_live_sends_typed_text_after_its_screenshot_and_waits_for_tool_tu
     assert_eq!(client.await.unwrap(), [BrainEvent::Finished]);
     drop(tx);
 }
+
+#[tokio::test]
+async fn gemini_live_sends_text_immediately_when_no_screenshot_is_pending() {
+    let listener = bind().await;
+    let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
+    let (tx, rx) = unbounded();
+    tx.unbounded_send(BrainInput::Text("ready".into())).unwrap();
+    // Keep `tx` open, matching an interactive headless or text-only session.
+    let mut events = live.open(context(), rx.boxed());
+    let mut ws = tokio::select! {
+        event = events.next() => panic!("unexpected event: {event:?}"),
+        ws = async {
+            let mut ws = live_server(&listener, true).await;
+            let message = tokio::time::timeout(Duration::from_millis(150), receive(&mut ws))
+                .await
+                .expect("text must not wait 400ms when no screenshot is queued");
+            assert_eq!(message["realtimeInput"]["text"], "ready");
+            ws
+        } => ws,
+    };
+    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    assert_eq!(events.try_next().await.unwrap(), Some(BrainEvent::Finished));
+    drop(tx);
+}
