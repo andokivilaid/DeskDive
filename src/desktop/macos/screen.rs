@@ -301,6 +301,80 @@ unsafe extern "C" {
 const CG_BITMAP_ALPHA_INFO_MASK: u32 = 0x1F;
 const CG_COLOR_SPACE_MODEL_RGB: i32 = 1;
 
+#[derive(Clone, Copy)]
+enum PixelLayout {
+    RgbaDirect,
+    RgbaSkip,
+    BgraDirect,
+    BgraSkip,
+}
+
+#[inline]
+fn convert_rows(
+    src: &[u8],
+    stride: usize,
+    row_bytes: usize,
+    y0: usize,
+    layout: PixelLayout,
+    dst: &mut [std::mem::MaybeUninit<u8>],
+) {
+    for (dy, dst_row) in dst.chunks_exact_mut(row_bytes).enumerate() {
+        let start = (y0 + dy) * stride;
+        let src_row = &src[start..start + row_bytes];
+        match layout {
+            PixelLayout::RgbaDirect => {
+                // SAFETY: `&[u8]` and `&[MaybeUninit<u8>]` have identical layout.
+                let src_uninit = unsafe {
+                    std::slice::from_raw_parts(
+                        src_row.as_ptr().cast::<std::mem::MaybeUninit<u8>>(),
+                        row_bytes,
+                    )
+                };
+                dst_row.copy_from_slice(src_uninit);
+            }
+            PixelLayout::RgbaSkip => {
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0)
+                {
+                    d[0].write(s[0]);
+                    d[1].write(s[1]);
+                    d[2].write(s[2]);
+                    d[3].write(255);
+                }
+            }
+            PixelLayout::BgraDirect => {
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0)
+                {
+                    d[0].write(s[2]);
+                    d[1].write(s[1]);
+                    d[2].write(s[0]);
+                    d[3].write(s[3]);
+                }
+            }
+            PixelLayout::BgraSkip => {
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0)
+                {
+                    d[0].write(s[2]);
+                    d[1].write(s[1]);
+                    d[2].write(s[0]);
+                    d[3].write(255);
+                }
+            }
+        }
+    }
+}
+
 /// Fast single-display pixel extraction avoiding zero-fill and `CGContext`
 /// software compositing when the `CGImage` already matches `bounds` in 8-bit
 /// 32-bpp RGB/RGBA or BGRA layout.
@@ -337,23 +411,28 @@ fn extract_direct(bounds: Rect, image: &CGImage) -> Option<RgbaImage> {
     }
     let is_rgba_order = byte_order == 0 || byte_order == kCGBitmapByteOrder32Big;
     let is_bgra_order = byte_order == (CGImageByteOrderInfo::CGImageByteOrder32Little as u32);
-    let rgba_direct = is_rgba_order
+    let layout = if is_rgba_order
         && matches!(
             alpha,
             x if x == CGImageAlphaInfo::CGImageAlphaPremultipliedLast as u32
                 || x == CGImageAlphaInfo::CGImageAlphaLast as u32
-        );
-    let rgba_skip = is_rgba_order && alpha == CGImageAlphaInfo::CGImageAlphaNoneSkipLast as u32;
-    let bgra_direct = is_bgra_order
+        ) {
+        PixelLayout::RgbaDirect
+    } else if is_rgba_order && alpha == CGImageAlphaInfo::CGImageAlphaNoneSkipLast as u32 {
+        PixelLayout::RgbaSkip
+    } else if is_bgra_order
         && matches!(
             alpha,
             x if x == CGImageAlphaInfo::CGImageAlphaPremultipliedFirst as u32
                 || x == CGImageAlphaInfo::CGImageAlphaFirst as u32
-        );
-    let bgra_skip = is_bgra_order && alpha == CGImageAlphaInfo::CGImageAlphaNoneSkipFirst as u32;
-    if !(rgba_direct || rgba_skip || bgra_direct || bgra_skip) {
+        )
+    {
+        PixelLayout::BgraDirect
+    } else if is_bgra_order && alpha == CGImageAlphaInfo::CGImageAlphaNoneSkipFirst as u32 {
+        PixelLayout::BgraSkip
+    } else {
         return None;
-    }
+    };
 
     let data = image.data();
     let src = data.bytes();
@@ -363,53 +442,48 @@ fn extract_direct(bounds: Rect, image: &CGImage) -> Option<RgbaImage> {
     }
 
     let total = row_bytes.checked_mul(height)?;
-    let out = if rgba_direct {
-        let mut buf = Vec::with_capacity(total);
-        if stride == row_bytes {
-            buf.extend_from_slice(&src[..total]);
-        } else {
-            for y in 0..height {
-                let start = y * stride;
-                buf.extend_from_slice(&src[start..start + row_bytes]);
-            }
-        }
-        buf
+    let mut out = Vec::<u8>::with_capacity(total);
+    if matches!(layout, PixelLayout::RgbaDirect) && stride == row_bytes {
+        out.extend_from_slice(&src[..total]);
+        return RgbaImage::from_raw(bounds.width, bounds.height, out);
+    }
+
+    let threads = if width.saturating_mul(height) >= 500_000 && height >= 64 {
+        static WORKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        (*WORKERS.get_or_init(|| {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+                .min(4)
+        }))
+        .min(height / 32)
+        .max(1)
     } else {
-        let mut buf = vec![0u8; total];
-        for y in 0..height {
-            let src_row = &src[y * stride..y * stride + row_bytes];
-            let dst_row = &mut buf[y * row_bytes..(y + 1) * row_bytes];
-            if rgba_skip {
-                for (s, d) in src_row
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(dst_row.as_chunks_mut::<4>().0)
-                {
-                    *d = [s[0], s[1], s[2], 255];
-                }
-            } else if bgra_direct {
-                for (s, d) in src_row
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(dst_row.as_chunks_mut::<4>().0)
-                {
-                    *d = [s[2], s[1], s[0], s[3]];
-                }
-            } else {
-                for (s, d) in src_row
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(dst_row.as_chunks_mut::<4>().0)
-                {
-                    *d = [s[2], s[1], s[0], 255];
-                }
-            }
-        }
-        buf
+        1
     };
+
+    let spare = &mut out.spare_capacity_mut()[..total];
+    if threads == 1 {
+        convert_rows(src, stride, row_bytes, 0, layout, spare);
+    } else {
+        let rows_per_strip = height.div_ceil(threads);
+        std::thread::scope(|s| {
+            let mut strips = spare.chunks_mut(rows_per_strip * row_bytes).enumerate();
+            let first = strips.next();
+            for (idx, chunk) in strips {
+                let y0 = idx * rows_per_strip;
+                s.spawn(move || convert_rows(src, stride, row_bytes, y0, layout, chunk));
+            }
+            if let Some((_, chunk)) = first {
+                convert_rows(src, stride, row_bytes, 0, layout, chunk);
+            }
+        });
+    }
+    // SAFETY: `spare` covers `0..total` in exact `row_bytes` rows and every
+    // element was written by `convert_rows`.
+    unsafe {
+        out.set_len(total);
+    }
     RgbaImage::from_raw(bounds.width, bounds.height, out)
 }
 
@@ -783,35 +857,45 @@ mod tests {
     #[test]
     fn direct_compose_matches_cgcontext_for_rgba_and_bgra() {
         use core_graphics::base::{kCGBitmapByteOrder32Little, kCGImageAlphaPremultipliedFirst};
-        let bounds = Rect {
-            x: 0,
-            y: 0,
-            width: 64,
-            height: 32,
-        };
-        for info in [
-            kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast,
-            kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,
+        for bounds in [
+            Rect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 32,
+            },
+            // Exercise the parallel strip path (>= 500k pixels).
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1000,
+                height: 600,
+            },
         ] {
-            let ctx = CGContext::create_bitmap_context(
-                None,
-                bounds.width as usize,
-                bounds.height as usize,
-                8,
-                // Deliberately pad bytes_per_row to exercise strided copies.
-                bounds.width as usize * 4 + 64,
-                &CGColorSpace::create_device_rgb(),
-                info,
-            );
-            ctx.set_rgb_fill_color(0.2, 0.6, 0.8, 1.0);
-            ctx.fill_rect(CGRect::new(
-                &CGPoint::default(),
-                &CGSize::new(bounds.width.into(), bounds.height.into()),
-            ));
-            let image = ctx.create_image().unwrap();
-            let direct = extract_direct(bounds, &image).expect("direct extraction");
-            let fallback = compose_cgcontext(bounds, [Ok((bounds, image))]).unwrap();
-            assert_eq!(direct, fallback, "bitmap_info={info:#x}");
+            for info in [
+                kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast,
+                kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,
+            ] {
+                let ctx = CGContext::create_bitmap_context(
+                    None,
+                    bounds.width as usize,
+                    bounds.height as usize,
+                    8,
+                    // Deliberately pad bytes_per_row to exercise strided copies.
+                    bounds.width as usize * 4 + 64,
+                    &CGColorSpace::create_device_rgb(),
+                    info,
+                );
+                ctx.set_rgb_fill_color(0.2, 0.6, 0.8, 1.0);
+                ctx.fill_rect(CGRect::new(
+                    &CGPoint::default(),
+                    &CGSize::new(bounds.width.into(), bounds.height.into()),
+                ));
+                let image = ctx.create_image().unwrap();
+                let direct = extract_direct(bounds, &image).expect("direct extraction");
+                let fallback = compose_cgcontext(bounds, [Ok((bounds, image))]).unwrap();
+                assert_eq!(direct, fallback, "bounds={bounds:?} bitmap_info={info:#x}");
+            }
         }
     }
 }

@@ -213,7 +213,9 @@ impl Live {
             if open
                 && session.encoding.is_empty()
                 && ready_frame.is_none()
-                && Instant::now() >= next_frame
+                && (Instant::now() >= next_frame
+                    || session.text_deadline.is_some()
+                    || !session.deferred_tools.is_empty())
                 && session.latest.is_some()
             {
                 session
