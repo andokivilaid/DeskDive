@@ -22,7 +22,14 @@ struct Chunk {
 }
 
 fn power(pcm: &[i16]) -> f64 {
-    pcm.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / pcm.len().max(1) as f64
+    let sum: u64 = pcm
+        .iter()
+        .map(|&s| {
+            let x = i64::from(s);
+            (x * x) as u64
+        })
+        .sum();
+    sum as f64 / pcm.len().max(1) as f64
 }
 
 impl EchoGate {

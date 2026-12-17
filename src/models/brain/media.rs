@@ -205,9 +205,15 @@ pub(crate) fn downscale_rgba_roi(
 /// Strip alpha from an RGBA buffer without cloning the source `RgbaImage`.
 pub(in crate::models) fn rgba_to_rgb(frame: &RgbaImage) -> Vec<u8> {
     let raw = frame.as_raw();
-    let mut rgb = Vec::with_capacity((raw.len() / 4) * 3);
-    for px in raw.as_chunks::<4>().0 {
-        rgb.extend_from_slice(&px[..3]);
+    let pixels = raw.len() / 4;
+    let mut rgb = vec![0u8; pixels * 3];
+    for (src, dst) in raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgb.as_chunks_mut::<3>().0)
+    {
+        *dst = [src[0], src[1], src[2]];
     }
     rgb
 }
