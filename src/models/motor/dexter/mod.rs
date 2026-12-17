@@ -6,7 +6,7 @@ use std::{
 };
 
 use futures::{StreamExt, stream};
-use image::{RgbImage, RgbaImage, buffer::ConvertBuffer, codecs::jpeg::JpegEncoder};
+use image::{ExtendedColorType, RgbaImage, codecs::jpeg::JpegEncoder};
 use tokio::{
     sync::{Mutex, mpsc},
     time::timeout,
@@ -346,10 +346,11 @@ async fn encode(frame: Arc<RgbaImage>) -> Result<Vec<u8>, ModelError> {
         return Err(ModelError::Config("Empty VLA image".into()));
     }
     tokio::task::spawn_blocking(move || {
-        let rgb: RgbImage = frame.convert();
-        let mut jpeg = Vec::new();
+        let (width, height) = frame.dimensions();
+        let rgb = crate::models::brain::media::rgba_to_rgb(&frame);
+        let mut jpeg = Vec::with_capacity(((width as usize * height as usize) / 6).max(4096));
         JpegEncoder::new_with_quality(&mut jpeg, 90)
-            .encode_image(&rgb)
+            .encode(&rgb, width, height, ExtendedColorType::Rgb8)
             .map_err(|_| ModelError::Config("Cannot encode VLA image".into()))?;
         Ok(jpeg)
     })
