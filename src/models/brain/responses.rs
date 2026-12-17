@@ -21,11 +21,35 @@ const INSTRUCTIONS: &str = "You are DeskDive, a desktop assistant. Use the provi
 
 #[derive(Clone)]
 pub(super) struct Responses {
-    motor: super::MotorMode,
+    tools: Arc<Value>,
     transport: Transport,
     model: String,
     reasoning_effort: Option<String>,
     sessions: Arc<Mutex<HashMap<String, Session>>>,
+}
+
+fn has_image(items: &[Value]) -> bool {
+    items.iter().any(|item| {
+        item["type"] == "message"
+            && item["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|part| part["type"] == "input_image"))
+    })
+}
+
+fn prune_images(items: &mut [Value]) {
+    const OMITTED: &str = "[prior screenshot omitted]";
+    for item in items {
+        if item["type"] == "message"
+            && let Some(Value::Array(blocks)) = item.get_mut("content")
+        {
+            let before = blocks.len();
+            blocks.retain(|part| part["type"] != "input_image");
+            if blocks.len() < before && blocks.is_empty() {
+                blocks.push(json!({"type":"input_text","text":OMITTED}));
+            }
+        }
+    }
 }
 
 type Session = Arc<Mutex<Transcript>>;
@@ -333,8 +357,14 @@ impl Responses {
                 "Responses requires an HTTP endpoint".into(),
             ));
         }
+        let mut tools = tools::declarations(motor);
+        for tool in &mut tools {
+            tool["type"] = json!("function");
+            // Preserve optional arguments such as click.button and inspect.target.
+            tool["strict"] = json!(false);
+        }
         Ok(Self {
-            motor,
+            tools: Arc::new(Value::Array(tools)),
             transport,
             model: profile.model.as_deref().unwrap_or("gpt-4o-mini").into(),
             reasoning_effort: profile.reasoning_effort.clone(),
@@ -348,15 +378,9 @@ impl Responses {
         turn: &[Value],
         events: &Events<BrainEvent>,
     ) -> Result<Reply, ModelError> {
-        let mut tools = tools::declarations(self.motor);
-        for tool in &mut tools {
-            tool["type"] = json!("function");
-            // Preserve optional arguments such as click.button and inspect.target.
-            tool["strict"] = json!(false);
-        }
         let mut body = json!({
             "model":self.model, "instructions":INSTRUCTIONS, "stream":true,
-            "tools":tools, "input":history.iter().chain(turn).collect::<Vec<_>>(),
+            "tools":self.tools.as_ref(), "input":history.iter().chain(turn).collect::<Vec<_>>(),
         });
         if let Some(effort) = &self.reasoning_effort {
             body["reasoning"] = json!({"effort":effort});
@@ -497,6 +521,7 @@ impl Brain for Responses {
                     screen = Some((observation, scene_revision));
                 }
                 let mut scene = history.scene;
+                let has_new_image = screen.is_some();
                 if let Some((observation, revision)) = screen.take() {
                     scene.observation_id = Some(observation.observation_id);
                     scene.revision = revision;
@@ -507,7 +532,16 @@ impl Brain for Responses {
                 if !content.is_empty() {
                     turn.push(json!({"type":"message","role":"user","content":content}));
                 }
-                let reply = client.complete(&history.items, &turn, &events).await?;
+                let mut pruned = (has_new_image && has_image(&history.items)).then(|| {
+                    let mut items = history.items.clone();
+                    prune_images(&mut items);
+                    items
+                });
+                let sent = pruned.as_deref().unwrap_or(&history.items);
+                let reply = client.complete(sent, &turn, &events).await?;
+                if let Some(items) = pruned.take() {
+                    history.items = items;
+                }
                 history.commit(&ctx, scene, turn, reply, &events).await?;
             }
             Ok(())

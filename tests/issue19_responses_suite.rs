@@ -925,3 +925,56 @@ async fn delta_only_text_after_call_keeps_explicit_output_index_order() {
     );
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn newer_screenshots_prune_stale_input_images_from_responses_history() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener), None).unwrap();
+    let count_images = |body: &Value| {
+        body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["content"].as_array())
+            .flatten()
+            .filter(|part| part["type"] == "input_image")
+            .count()
+    };
+    let server = tokio::spawn(async move {
+        // Turn 1: initial screenshot + prompt.
+        let (socket, first) = responses_request(&listener).await;
+        assert_eq!(count_images(&first), 1);
+        sse(socket, &[json!({"type":"response.completed"})]).await;
+
+        // Turn 2: new screenshot arrives -> prior screenshot must be pruned.
+        let (socket, second) = responses_request(&listener).await;
+        assert_eq!(count_images(&second), 1);
+        sse(socket, &[json!({"type":"response.completed"})]).await;
+
+        // Turn 3: follow-up text without a new screenshot keeps turn 2's image.
+        let (socket, third) = responses_request(&listener).await;
+        assert_eq!(count_images(&third), 1);
+        sse(socket, &[json!({"type":"response.completed"})]).await;
+    });
+    assert_eq!(
+        run(
+            &*model,
+            vec![frame(1, 8, 4), BrainInput::Text("step 1".into())]
+        )
+        .await,
+        [BrainEvent::Finished]
+    );
+    assert_eq!(
+        run(
+            &*model,
+            vec![frame(2, 8, 4), BrainInput::Text("step 2".into())]
+        )
+        .await,
+        [BrainEvent::Finished]
+    );
+    assert_eq!(
+        run(&*model, vec![BrainInput::Text("step 3".into())]).await,
+        [BrainEvent::Finished]
+    );
+    server.await.unwrap();
+}

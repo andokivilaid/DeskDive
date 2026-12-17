@@ -2,6 +2,7 @@
 //! are mono signed little-endian PCM at 16 kHz and 24 kHz respectively.
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
     time::Duration,
 };
 
@@ -36,7 +37,7 @@ impl Update {
 
 #[derive(Clone)]
 pub(in crate::models) struct Live {
-    motor: super::MotorMode,
+    tools: Arc<Value>,
     transport: Transport,
     model: String,
 }
@@ -69,8 +70,9 @@ impl Live {
             ));
         }
         let model = profile.model.as_deref().unwrap_or("gemini-4-live");
+        let tools = Arc::new(json!([{"functionDeclarations":tools::declarations(motor)}]));
         Ok(Self {
-            motor,
+            tools,
             transport,
             model: format!("models/{}", model.trim_start_matches("models/")),
         })
@@ -88,7 +90,7 @@ impl Live {
             "inputAudioTranscription":{}, "outputAudioTranscription":{}
         });
         if matches!(destination, Destination::Brain(_)) {
-            setup["tools"] = json!([{"functionDeclarations":tools::declarations(self.motor)}]);
+            setup["tools"] = self.tools.as_ref().clone();
         }
         send(&mut socket, json!({"setup":setup})).await?;
         let ack = receive(&mut socket).await?.ok_or_else(invalid_response)?;
