@@ -293,10 +293,32 @@ fn point(value: &Value, field: &str) -> Result<NormPoint, ModelError> {
             .as_f64()
             .ok_or_else(|| invalid(format!("{field}.{key} must be a number in [0,1]")))
     };
-    Ok(NormPoint {
+    Ok(from_norm1000(NormPoint {
         x: axis("x")?,
         y: axis("y")?,
-    })
+    }))
+}
+
+/// Gemini models natively emit points as whole numbers on a 0-1000 grid.
+/// When either axis exceeds 1 and both are whole numbers in [0,1000], read
+/// the point as norm1000. Fractional overshoots such as 1.01 stay rejected.
+fn from_norm1000(p: NormPoint) -> NormPoint {
+    let thousand = |v: f64| (0.0..=1000.0).contains(&v) && v.fract() == 0.0;
+    if !valid_point(p) && thousand(p.x) && thousand(p.y) {
+        NormPoint {
+            x: p.x / 1000.0,
+            y: p.y / 1000.0,
+        }
+    } else {
+        p
+    }
+}
+
+/// Models sometimes echo a schema placeholder such as "<string>" for an
+/// optional enum. Treat it as omitted.
+fn placeholder(value: &str) -> bool {
+    let v = value.trim();
+    v.is_empty() || (v.starts_with('<') && v.ends_with('>'))
 }
 
 fn rect(value: &Value, field: &str) -> Result<Rect, ModelError> {
@@ -444,6 +466,7 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
                 None | Some(Value::Null) => MouseButton::Left,
                 Some(value) => match value.as_str() {
                     Some("left") => MouseButton::Left,
+                    Some(v) if placeholder(v) => MouseButton::Left,
                     Some("middle") => MouseButton::Middle,
                     Some("right") => MouseButton::Right,
                     _ => return Err(invalid("button must be left, middle or right")),

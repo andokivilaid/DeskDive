@@ -674,9 +674,28 @@ impl Owner {
         let cancels_reviewed = matches!(update, Update::Cancelled(_))
             && self.active_command.as_ref() == Some(&envelope.command_id)
             && envelope.observation_id == self.review_observation;
+        // Text, key, wait and whole-screen inspect actions carry no screen coordinates, so a newer
+        // frame cannot make them point at the wrong place. Let a batched
+        // "click, then type" run its second step instead of rejecting it.
+        // This only applies while a newer, valid frame exists: when the
+        // current observation was invalidated (tab switch, failed capture),
+        // the screen is unknown and every stale action is still rejected.
+        let coordinate_free = matches!(
+            update,
+            Update::Ready(
+                Action::Text(_)
+                    | Action::Key { .. }
+                    | Action::Wait(_)
+                    | Action::Inspect { target: None }
+            )
+        ) && matches!(
+            (envelope.observation_id, status.observation_id),
+            (Some(sent), Some(current)) if sent < current
+        );
         if envelope.observation_id.is_some()
             && envelope.observation_id != status.observation_id
             && !cancels_reviewed
+            && !coordinate_free
         {
             return Some(Ok(self.nack("Stale observation")));
         }

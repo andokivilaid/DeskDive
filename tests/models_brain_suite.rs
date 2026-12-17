@@ -3172,3 +3172,60 @@ fn live_defers_tool_result_until_cancellation_behind_transcription_is_processed(
         ));
     });
 }
+
+/// The owner queues a typed command before its screenshot. Gemini must get the
+/// screenshot first, and a turn that ends on an unanswered tool call is not
+/// finished until that call's response has produced a later turn.
+#[tokio::test]
+async fn gemini_live_sends_typed_text_after_its_screenshot_and_waits_for_tool_turns() {
+    let listener = bind().await;
+    let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
+    let (tx, rx) = unbounded();
+    tx.unbounded_send(BrainInput::Text("go".into())).unwrap();
+    tx.unbounded_send(frame(11, 8, 8)).unwrap();
+    let mut events = live.open(context(), rx.boxed());
+    let mut ws = tokio::select! {
+        event = events.next() => panic!("unexpected event: {event:?}"),
+        ws = async {
+            let mut ws = live_server(&listener, true).await;
+            assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
+            assert_eq!(receive(&mut ws).await["realtimeInput"]["text"], "go");
+            ws
+        } => ws,
+    };
+    send(
+        &mut ws,
+        json!({"toolCall":{"functionCalls":[{"id":"a","name":"inspect","args":{}}]}}),
+    )
+    .await;
+    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    assert!(matches!(
+        events.try_next().await.unwrap(),
+        Some(BrainEvent::Update { envelope, .. }) if envelope.command_id == "a"
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), events.next())
+            .await
+            .is_err(),
+        "a turn waiting on a tool response must not finish"
+    );
+    tx.unbounded_send(tool_result("a")).unwrap();
+    let client = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Some(event) = events.try_next().await.unwrap() {
+            let done = event == BrainEvent::Finished;
+            seen.push(event);
+            if done {
+                break;
+            }
+        }
+        seen
+    });
+    assert_eq!(
+        receive(&mut ws).await["toolResponse"]["functionResponses"][0]["id"],
+        "a"
+    );
+    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    assert_eq!(client.await.unwrap(), [BrainEvent::Finished]);
+    drop(tx);
+}

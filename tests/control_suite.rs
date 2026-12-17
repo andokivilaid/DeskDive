@@ -4509,3 +4509,35 @@ async fn windows_browser_classes_require_a_browser_title_for_local_shortcuts() {
         }
     }
 }
+
+/// A batched "click, then type" sends both steps against the frame before the
+/// click. The text step has no coordinates, so a newer valid frame must not
+/// reject it, while a pointer action against the old frame is still stale.
+#[tokio::test]
+async fn coordinate_free_action_survives_a_newer_frame_but_pointer_action_does_not() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    control.observe(CaptureRequest::default()).await.unwrap();
+    let old = envelope(&control.status().await.unwrap());
+    control.observe(CaptureRequest::default()).await.unwrap();
+    assert!(control.status().await.unwrap().observation_id > old.observation_id);
+    assert!(matches!(
+        control
+            .submit(
+                old.clone(),
+                Update::Ready(Action::Click {
+                    target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
+                    button: MouseButton::Left,
+                    count: 1,
+                }),
+            )
+            .await,
+        Ok(ResultMsg::Nack { reason, .. }) if reason == "Stale observation"
+    ));
+    assert!(!matches!(
+        control
+            .submit(old, Update::Ready(Action::Text("typed".into())))
+            .await,
+        Ok(ResultMsg::Nack { .. })
+    ));
+}

@@ -24,6 +24,8 @@ use crate::{
 
 const API_PATH: &str =
     "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+/// How long a typed command waits for its screenshot before going alone.
+const TEXT_FRAME_WAIT: Duration = Duration::from_millis(400);
 const MALFORMED_CALL_LIMIT: usize = 3;
 const MAX_COALESCED_OBSERVATIONS: usize = 64;
 type EncodedFrame = (u64, u64, Result<String, ModelError>);
@@ -115,11 +117,13 @@ impl Live {
                     };
                     if invalidated {
                         ready_frame = None;
+                        session.frame_ready = false;
                     }
                     if open
                         && let Some(item) = tokio::task::unconstrained(input.next()).now_or_never()
                     {
-                        let eligible = ready_frame.is_none() && Instant::now() >= next_frame;
+                        let eligible = ready_frame.is_none()
+                            && (Instant::now() >= next_frame || session.text_deadline.is_some());
                         session
                             .handle_input(
                                 &mut input,
@@ -151,6 +155,8 @@ impl Live {
                     session.scene.revision = revision;
                     session.awaiting_turn = true;
                 }
+                session.frame_ready = false;
+                session.flush_text(&mut socket).await?;
                 break;
             }
 
@@ -172,6 +178,8 @@ impl Live {
                 && ready_frame.is_none()
                 && session.deferred_tools.is_empty()
             {
+                // No screenshot is coming anymore: typed text goes now.
+                session.send_deferred_text(&mut socket).await?;
                 if session.audio {
                     send(
                         &mut socket,
@@ -189,16 +197,21 @@ impl Live {
             tokio::select! {
                 Some(frame) = session.encoding.next(), if !session.encoding.is_empty() => {
                     ready_frame = Some(frame);
+                    session.frame_ready = true;
                 }
                 incoming = receive(&mut socket) => {
                     match session.handle_incoming(&ctx, &destination, &mut socket, incoming?).await? {
                         None => return Ok(()),
-                        Some(true) => ready_frame = None,
+                        Some(true) => {
+                            ready_frame = None;
+                            session.frame_ready = false;
+                            session.flush_text(&mut socket).await?;
+                        }
                         Some(false) => {}
                     }
                 }
                 item = input.next(), if open => {
-                    let eligible = ready_frame.is_none() && Instant::now() >= next_frame;
+                    let eligible = ready_frame.is_none() && (Instant::now() >= next_frame || session.text_deadline.is_some());
                     session
                         .handle_input(
                             &mut input,
@@ -212,6 +225,11 @@ impl Live {
                 }
                 _ = tokio::time::sleep_until(next_frame),
                     if open && session.encoding.is_empty() && ready_frame.is_none() && session.latest.is_some() => {}
+                _ = tokio::time::sleep_until(session.text_deadline.unwrap_or_else(Instant::now)),
+                    if session.text_deadline.is_some() && ready_frame.is_none() => {
+                    session.frame_ready = false;
+                    session.flush_text(&mut socket).await?;
+                }
             }
         }
     }
@@ -275,9 +293,56 @@ struct Session {
     echo: EchoGate,
     speaking: bool,
     transcript: String,
+    /// Typed commands held until the screenshot being encoded is sent, so the
+    /// model sees the screen with the request instead of asking to inspect.
+    deferred_text: VecDeque<String>,
+    frame_ready: bool,
+    /// While text waits for its screenshot, admit the next frame immediately.
+    text_deadline: Option<Instant>,
+    /// Input ended, so no tool response can arrive for a pending call.
+    input_closed: bool,
 }
 
 impl Session {
+    fn frame_pending(&self) -> bool {
+        self.frame_ready || !self.encoding.is_empty()
+    }
+
+    async fn flush_text(&mut self, socket: &mut Socket) -> Result<(), ModelError> {
+        let expired = self.text_deadline.is_some_and(|d| Instant::now() >= d);
+        if self.frame_pending() && !expired {
+            return Ok(());
+        }
+        self.send_deferred_text(socket).await
+    }
+
+    async fn send_deferred_text(&mut self, socket: &mut Socket) -> Result<(), ModelError> {
+        self.text_deadline = None;
+        while let Some(text) = self.deferred_text.pop_front() {
+            self.send_input(socket, BrainInput::Text(text)).await?;
+        }
+        Ok(())
+    }
+
+    fn defer_text(&mut self, text: String) {
+        self.deferred_text.push_back(text);
+        self.text_deadline
+            .get_or_insert_with(|| Instant::now() + TEXT_FRAME_WAIT);
+    }
+
+    /// Sends other input in FIFO order. Typed text that is not waiting for a
+    /// known screenshot must not be overtaken by later audio.
+    async fn send_after_text(
+        &mut self,
+        socket: &mut Socket,
+        item: BrainInput,
+    ) -> Result<(), ModelError> {
+        if !self.deferred_text.is_empty() && !self.frame_pending() && self.latest.is_none() {
+            self.send_deferred_text(socket).await?;
+        }
+        self.send_input(socket, item).await
+    }
+
     fn admit_latest(&mut self) {
         if let Some((observation, revision)) = self.latest.take() {
             self.encoding.push(
@@ -315,6 +380,7 @@ impl Session {
                     }
                     Some(None) => {
                         *open = false;
+                        self.input_closed = true;
                         if !fresh {
                             self.latest = None;
                         }
@@ -331,7 +397,8 @@ impl Session {
                     Some(Some(BrainInput::ToolResult { command_id, result })) => {
                         self.deferred_tools.push_back((command_id, result));
                     }
-                    Some(Some(other)) => self.send_input(socket, other).await?,
+                    Some(Some(BrainInput::Text(text))) => self.defer_text(text),
+                    Some(Some(other)) => self.send_after_text(socket, other).await?,
                 }
             }
             if drained {
@@ -371,10 +438,12 @@ impl Session {
             Some(BrainInput::ToolResult { command_id, result }) => {
                 self.deferred_tools.push_back((command_id, result));
             }
-            Some(other) => self.send_input(socket, other).await?,
+            Some(BrainInput::Text(text)) => self.defer_text(text),
+            Some(other) => self.send_after_text(socket, other).await?,
             None => {
                 self.latest = None;
                 *open = false;
+                self.input_closed = true;
             }
         }
         Ok(())
@@ -617,7 +686,13 @@ impl Session {
             }
             // An interrupted turn still gets a turnComplete. Its replacement
             // has already started sending PCM on this socket.
-            if content["turnComplete"] == true && !std::mem::take(&mut self.interrupted) {
+            // A turn that ends on a tool call continues after the tool response,
+            // so it is not finished while that call is still pending. Once
+            // input has ended no response can come, so the turn is over.
+            if content["turnComplete"] == true
+                && !std::mem::take(&mut self.interrupted)
+                && (self.pending.is_empty() || self.input_closed)
+            {
                 events.emit(BrainEvent::Finished).await?;
             }
         }

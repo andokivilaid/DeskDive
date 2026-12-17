@@ -147,11 +147,29 @@ impl Live {
 }
 
 #[tokio::test]
+async fn live_reads_norm1000_points_and_ignores_placeholder_button() {
+    let mut live = Live::open().await;
+    assert_eq!(
+        live.accepted(
+            "click",
+            json!({"button":"<string>","target":{"point":{"x":154,"y":947}}}),
+            1
+        )
+        .await,
+        Update::Ready(Action::Click {
+            target: Target::Point(NormPoint { x: 0.154, y: 0.947 }),
+            button: MouseButton::Left,
+            count: 1,
+        })
+    );
+}
+
+#[tokio::test]
 async fn live_rejects_out_of_range_click_then_runs_a_correction_on_the_same_socket() {
     let mut live = Live::open().await;
     live.rejected(
         "click",
-        json!({"target":{"point":{"x":925,"y":20}}}),
+        json!({"target":{"point":{"x":1925,"y":20}}}),
         "[0,1]",
     )
     .await;
@@ -397,7 +415,7 @@ async fn malformed_arguments_point_to_the_field_and_never_consume_a_sequence_num
         ),
         (
             "arrow",
-            json!({"from":{"x":0,"y":1},"to":{"x":0,"y":2}}),
+            json!({"from":{"x":0,"y":1},"to":{"x":0,"y":1.5}}),
             "to.y",
         ),
         (
@@ -456,7 +474,7 @@ async fn rejected_tool_warnings_include_field_diagnostics_without_private_payloa
     live.rejected(
         "label",
         json!({
-            "at":{"x":900,"y":0.5},
+            "at":{"x":1900,"y":0.5},
             "text":"PRIVATE label",
             "PRIVATE key":{"data":"QUJD".repeat(4096)}
         }),
@@ -540,7 +558,7 @@ async fn duplex_correction_requires_local_confirm_then_barge_in_keeps_the_same_s
     send(
         &mut socket,
         json!({"toolCall":{"functionCalls":[{
-            "id":"bad","name":"click","args":{"target":{"point":{"x":600,"y":800}}}
+            "id":"bad","name":"click","args":{"target":{"point":{"x":1600,"y":1800}}}
         }]}}),
     )
     .await;
