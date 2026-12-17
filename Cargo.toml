@@ -63,3 +63,8 @@ tokio = { version = "1", features = ["rt", "macros", "net", "time", "test-util"]
 
 [build-dependencies]
 cc = "1.14"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
