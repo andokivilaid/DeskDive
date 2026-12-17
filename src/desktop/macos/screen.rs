@@ -1,7 +1,7 @@
 //! Quartz places screens in points. The model, frame and HUD use backing pixels.
 use super::objc::{Id, Pool, class, msg};
 use super::*;
-use core_graphics::image::CGImage;
+use core_graphics::image::{CGImage, CGImageAlphaInfo, CGImageByteOrderInfo};
 use core_graphics::{
     base::{kCGBitmapByteOrder32Big, kCGImageAlphaPremultipliedLast},
     color_space::CGColorSpace,
@@ -290,7 +290,158 @@ fn compose_screenshots<'a>(
     )
 }
 
+unsafe extern "C" {
+    fn CGImageGetBitmapInfo(image: core_graphics::sys::CGImageRef) -> u32;
+    fn CGImageGetColorSpace(
+        image: core_graphics::sys::CGImageRef,
+    ) -> core_graphics::sys::CGColorSpaceRef;
+    fn CGColorSpaceGetModel(space: core_graphics::sys::CGColorSpaceRef) -> i32;
+}
+
+const CG_BITMAP_ALPHA_INFO_MASK: u32 = 0x1F;
+const CG_COLOR_SPACE_MODEL_RGB: i32 = 1;
+
+/// Fast single-display pixel extraction avoiding zero-fill and `CGContext`
+/// software compositing when the `CGImage` already matches `bounds` in 8-bit
+/// 32-bpp RGB/RGBA or BGRA layout.
+fn extract_direct(bounds: Rect, image: &CGImage) -> Option<RgbaImage> {
+    let width = bounds.width as usize;
+    let height = bounds.height as usize;
+    if width == 0
+        || height == 0
+        || image.width() != width
+        || image.height() != height
+        || image.bits_per_component() != 8
+        || image.bits_per_pixel() != 32
+    {
+        return None;
+    }
+    let (bitmap_info, color_model) = unsafe {
+        let cs = CGImageGetColorSpace(image.as_ptr());
+        let model = if cs.is_null() {
+            -1
+        } else {
+            CGColorSpaceGetModel(cs)
+        };
+        (CGImageGetBitmapInfo(image.as_ptr()), model)
+    };
+    if color_model != CG_COLOR_SPACE_MODEL_RGB {
+        return None;
+    }
+    let byte_order = bitmap_info & (CGImageByteOrderInfo::CGImageByteOrderMask as u32);
+    let alpha = bitmap_info & CG_BITMAP_ALPHA_INFO_MASK;
+    let row_bytes = width * 4;
+    let stride = image.bytes_per_row();
+    if stride < row_bytes {
+        return None;
+    }
+    let is_rgba_order = byte_order == 0 || byte_order == kCGBitmapByteOrder32Big;
+    let is_bgra_order = byte_order == (CGImageByteOrderInfo::CGImageByteOrder32Little as u32);
+    let rgba_direct = is_rgba_order
+        && matches!(
+            alpha,
+            x if x == CGImageAlphaInfo::CGImageAlphaPremultipliedLast as u32
+                || x == CGImageAlphaInfo::CGImageAlphaLast as u32
+        );
+    let rgba_skip = is_rgba_order && alpha == CGImageAlphaInfo::CGImageAlphaNoneSkipLast as u32;
+    let bgra_direct = is_bgra_order
+        && matches!(
+            alpha,
+            x if x == CGImageAlphaInfo::CGImageAlphaPremultipliedFirst as u32
+                || x == CGImageAlphaInfo::CGImageAlphaFirst as u32
+        );
+    let bgra_skip = is_bgra_order && alpha == CGImageAlphaInfo::CGImageAlphaNoneSkipFirst as u32;
+    if !(rgba_direct || rgba_skip || bgra_direct || bgra_skip) {
+        return None;
+    }
+
+    let data = image.data();
+    let src = data.bytes();
+    let needed = (height - 1).checked_mul(stride)?.checked_add(row_bytes)?;
+    if src.len() < needed {
+        return None;
+    }
+
+    let total = row_bytes.checked_mul(height)?;
+    let out = if rgba_direct {
+        let mut buf = Vec::with_capacity(total);
+        if stride == row_bytes {
+            buf.extend_from_slice(&src[..total]);
+        } else {
+            for y in 0..height {
+                let start = y * stride;
+                buf.extend_from_slice(&src[start..start + row_bytes]);
+            }
+        }
+        buf
+    } else {
+        let mut buf = vec![0u8; total];
+        for y in 0..height {
+            let src_row = &src[y * stride..y * stride + row_bytes];
+            let dst_row = &mut buf[y * row_bytes..(y + 1) * row_bytes];
+            if rgba_skip {
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0)
+                {
+                    *d = [s[0], s[1], s[2], 255];
+                }
+            } else if bgra_direct {
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0)
+                {
+                    *d = [s[2], s[1], s[0], s[3]];
+                }
+            } else {
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0)
+                {
+                    *d = [s[2], s[1], s[0], 255];
+                }
+            }
+        }
+        buf
+    };
+    RgbaImage::from_raw(bounds.width, bounds.height, out)
+}
+
 fn compose(
+    bounds: Rect,
+    images: impl IntoIterator<Item = Result<(Rect, CGImage), DesktopError>>,
+) -> Result<RgbaImage, DesktopError> {
+    let mut iter = images.into_iter();
+    let first = match iter.next() {
+        Some(item) => item?,
+        None => return Ok(RgbaImage::new(bounds.width, bounds.height)),
+    };
+    let second = match iter.next() {
+        Some(item) => Some(item?),
+        None => {
+            if first.0 == bounds
+                && let Some(frame) = extract_direct(bounds, &first.1)
+            {
+                return Ok(frame);
+            }
+            None
+        }
+    };
+    compose_cgcontext(
+        bounds,
+        std::iter::once(Ok(first))
+            .chain(second.into_iter().map(Ok))
+            .chain(iter),
+    )
+}
+
+fn compose_cgcontext(
     bounds: Rect,
     images: impl IntoIterator<Item = Result<(Rect, CGImage), DesktopError>>,
 ) -> Result<RgbaImage, DesktopError> {
@@ -626,6 +777,41 @@ mod tests {
             assert_eq!(b.y, origin.y as i32);
             let last = (b.x + b.width as i32 - 1, b.y + b.height as i32 - 1);
             assert_eq!(screen.to_pixels(screen.to_point(last.0, last.1)), last);
+        }
+    }
+
+    #[test]
+    fn direct_compose_matches_cgcontext_for_rgba_and_bgra() {
+        use core_graphics::base::{kCGBitmapByteOrder32Little, kCGImageAlphaPremultipliedFirst};
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 32,
+        };
+        for info in [
+            kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast,
+            kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,
+        ] {
+            let ctx = CGContext::create_bitmap_context(
+                None,
+                bounds.width as usize,
+                bounds.height as usize,
+                8,
+                // Deliberately pad bytes_per_row to exercise strided copies.
+                bounds.width as usize * 4 + 64,
+                &CGColorSpace::create_device_rgb(),
+                info,
+            );
+            ctx.set_rgb_fill_color(0.2, 0.6, 0.8, 1.0);
+            ctx.fill_rect(CGRect::new(
+                &CGPoint::default(),
+                &CGSize::new(bounds.width.into(), bounds.height.into()),
+            ));
+            let image = ctx.create_image().unwrap();
+            let direct = extract_direct(bounds, &image).expect("direct extraction");
+            let fallback = compose_cgcontext(bounds, [Ok((bounds, image))]).unwrap();
+            assert_eq!(direct, fallback, "bitmap_info={info:#x}");
         }
     }
 }
