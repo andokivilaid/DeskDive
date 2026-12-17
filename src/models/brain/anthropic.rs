@@ -8,15 +8,8 @@ use super::{
     transport::{Transport, invalid_response},
 };
 
-pub(super) fn request(
-    transport: &Transport,
-    mut body: Value,
-    declarations: Vec<Value>,
-) -> RequestBuilder {
+pub(super) fn request(transport: &Transport, mut body: Value) -> RequestBuilder {
     body["max_tokens"] = json!(4096);
-    body["tools"] = Value::Array(declarations.into_iter().map(|tool| json!({
-        "name":tool["name"], "description":tool["description"], "input_schema":tool["parameters"],
-    })).collect());
     transport
         .post("/messages")
         .header("anthropic-version", "2023-06-01")

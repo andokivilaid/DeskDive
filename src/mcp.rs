@@ -36,7 +36,7 @@ pub async fn serve_stdio(control: ControlHandle) -> Result<(), McpError> {
 
 enum Packet {
     Request(Value),
-    Response(Value),
+    Response(Vec<u8>),
 }
 
 impl Packet {
@@ -88,21 +88,25 @@ pub async fn serve_rw(
             }
         };
         if let Some(response) = response {
-            let mut encoded = serde_json::to_vec(&response)?;
-            encoded.push(b'\n');
-            writer.write_all(&encoded).await?;
+            writer.write_all(&response).await?;
             writer.flush().await?;
         }
     }
     Ok(())
 }
 
+fn encode_json(value: &Value) -> Vec<u8> {
+    let mut encoded = serde_json::to_vec(value).expect("JSON-RPC response serializes");
+    encoded.push(b'\n');
+    encoded
+}
+
 fn decode(line: &mut Vec<u8>) -> Packet {
     let request = match serde_json::from_slice(line) {
         Ok(value) => Packet::Request(value),
-        Err(_) => {
-            Packet::Response(json!({"jsonrpc":"2.0","id":null,"error":error(-32700,"Parse error")}))
-        }
+        Err(_) => Packet::Response(encode_json(
+            &json!({"jsonrpc":"2.0","id":null,"error":error(-32700,"Parse error")}),
+        )),
     };
     line.clear();
     request
@@ -112,7 +116,7 @@ fn error(code: i32, message: impl Into<String>) -> Value {
     json!({"code": code, "message": message.into()})
 }
 
-async fn frame(control: &ControlHandle, packet: Packet) -> Option<Value> {
+async fn frame(control: &ControlHandle, packet: Packet) -> Option<Vec<u8>> {
     let request = match packet {
         Packet::Request(request) => request,
         Packet::Response(response) => return Some(response),
@@ -123,19 +127,34 @@ async fn frame(control: &ControlHandle, packet: Packet) -> Option<Value> {
         || method.is_none()
         || id.is_some_and(|id| !id.is_string() && !id.is_i64() && !id.is_u64())
     {
-        return Some(json!({"jsonrpc":"2.0","id":null,"error":error(-32600,"Invalid Request")}));
+        return Some(encode_json(
+            &json!({"jsonrpc":"2.0","id":null,"error":error(-32600,"Invalid Request")}),
+        ));
     }
     // Notifications carry no id. In particular, never run a fire-and-forget mutation.
     let id = id?;
     let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
-    let response = match dispatch(control, method?, params).await {
-        Ok(result) => json!({"jsonrpc":"2.0", "id":id, "result":result}),
-        Err(error) => json!({"jsonrpc":"2.0", "id":id, "error":error}),
+    let response = match dispatch(control, id, method?, params).await {
+        Ok(Encoded::Raw(bytes)) => bytes,
+        Ok(Encoded::Json(result)) => {
+            encode_json(&json!({"jsonrpc":"2.0", "id":id, "result":result}))
+        }
+        Err(error) => encode_json(&json!({"jsonrpc":"2.0", "id":id, "error":error})),
     };
     Some(response)
 }
 
-async fn dispatch(control: &ControlHandle, method: &str, params: Value) -> Result<Value, Value> {
+enum Encoded {
+    Json(Value),
+    Raw(Vec<u8>),
+}
+
+async fn dispatch(
+    control: &ControlHandle,
+    id: &Value,
+    method: &str,
+    params: Value,
+) -> Result<Encoded, Value> {
     if !params.is_object() {
         return Err(error(-32602, "Invalid params"));
     }
@@ -145,15 +164,15 @@ async fn dispatch(control: &ControlHandle, method: &str, params: Value) -> Resul
                 .as_str()
                 .filter(|v| matches!(*v, "2024-11-05" | "2025-03-26" | "2025-06-18"))
                 .unwrap_or("2025-11-25");
-            Ok(json!({
+            Ok(Encoded::Json(json!({
                 "protocolVersion":version,
                 "capabilities":{"tools":{"listChanged":false}},
                 "serverInfo":{"name":"deskdive","version":env!("CARGO_PKG_VERSION")}
-            }))
+            })))
         }
-        "ping" => Ok(json!({})),
-        "tools/call" => call(control, params).await,
-        "tools/list" => Ok(json!({"tools":tools()})),
+        "ping" => Ok(Encoded::Json(json!({}))),
+        "tools/call" => call(control, id, params).await,
+        "tools/list" => Ok(Encoded::Json(json!({"tools":tools()}))),
         _ => Err(error(-32601, "Method not found")),
     }
 }
@@ -299,7 +318,7 @@ fn envelope(status: &ControlStatus) -> Envelope {
     }
 }
 
-async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
+async fn call(control: &ControlHandle, id: &Value, request: Value) -> Result<Encoded, Value> {
     let name = request["name"]
         .as_str()
         .ok_or_else(|| error(-32602, "Expected a tool name"))?;
@@ -322,7 +341,7 @@ async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
                 control.resume().await.map_err(control_error)?;
             }
             let status = control.status().await.map_err(control_error)?;
-            return Ok(tool_result(json!(status), false));
+            return Ok(Encoded::Json(tool_result(json!(status), false)));
         }
         "desktop_observe" | "desktop_act" | "overlay_annotate" => {}
         _ => return Err(error(-32602, "Unknown tool")),
@@ -336,7 +355,9 @@ async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
         "desktop_observe" => {
             let capture = capture_params(args)?;
             let observation = control.observe(capture).await.map_err(control_error)?;
-            return screenshot(envelope(&status), observation).await;
+            return screenshot(id, envelope(&status), observation)
+                .await
+                .map(Encoded::Raw);
         }
         "desktop_act" => {
             let act: Act = params(args)?;
@@ -374,10 +395,10 @@ async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
             "verdict":evidence.verdict,"elapsed":evidence.elapsed
         }),
         ResultMsg::Failed(reason) => {
-            return Ok(tool_result(
+            return Ok(Encoded::Json(tool_result(
                 json!({"status":"failed","reason":reason}),
                 true,
-            ));
+            )));
         }
         ResultMsg::Nack {
             reason,
@@ -386,37 +407,32 @@ async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
         } => {
             let status = control.status().await.map_err(control_error)?;
             if let Some(review_id) = status.review_id {
-                return Ok(tool_result(
+                return Ok(Encoded::Json(tool_result(
                     json!({"status":"reviewing","review_id":review_id,"reason":reason}),
                     false,
-                ));
+                )));
             }
             if control::blocked(status.state) {
                 return Err(blocked(status.state));
             }
-            return Ok(tool_result(
+            return Ok(Encoded::Json(tool_result(
                 json!({
                     "status":"nack","reason":reason,"current_generation":current_generation,"current_revision":current_revision
                 }),
                 true,
-            ));
+            )));
         }
     };
-    Ok(tool_result(data, false))
+    Ok(Encoded::Json(tool_result(data, false)))
 }
 
-async fn screenshot(mut header: Envelope, observation: Observation) -> Result<Value, Value> {
+async fn screenshot(
+    id: &Value,
+    mut header: Envelope,
+    observation: Observation,
+) -> Result<Vec<u8>, Value> {
     let frame = observation.frame;
     let (width, height) = frame.dimensions();
-    let data = tokio::task::spawn_blocking(move || {
-        let png = crate::models::motor::vision::encode_png(&frame)?;
-        let mut encoded = String::with_capacity(png.len().div_ceil(3) * 4);
-        STANDARD.encode_string(&png, &mut encoded);
-        Ok::<_, image::ImageError>(encoded)
-    })
-    .await
-    .map_err(|_| error(-32603, "Image encoder unavailable"))?
-    .map_err(|err| error(-32603, err.to_string()))?;
     header.observation_id = Some(observation.observation_id);
     // Omit structuredContent on image-bearing responses: clients such as Codex
     // CLI serialize structuredContent alone and drop the sibling image block.
@@ -429,14 +445,30 @@ async fn screenshot(mut header: Envelope, observation: Observation) -> Result<Va
         "pointer": observation.pointer,
         "width": width,
         "height": height,
-    });
-    Ok(json!({
-        "content": [
-            {"type": "text", "text": meta.to_string()},
-            {"type": "image", "mimeType": "image/png", "data": data},
-        ],
-        "isError": false,
-    }))
+    })
+    .to_string();
+    let id = id.clone();
+    tokio::task::spawn_blocking(move || {
+        let png = crate::models::motor::vision::encode_png(&frame)?;
+        let b64_len = png.len().div_ceil(3) * 4;
+        let mut out = Vec::with_capacity(meta.len() + b64_len + 256);
+        out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+        let _ = serde_json::to_writer(&mut out, &id);
+        out.extend_from_slice(br#","result":{"content":[{"type":"text","text":"#);
+        let _ = serde_json::to_writer(&mut out, &meta);
+        out.extend_from_slice(br#"},{"type":"image","mimeType":"image/png","data":""#);
+        let start = out.len();
+        out.resize(start + b64_len, 0);
+        let written = STANDARD
+            .encode_slice(&png, &mut out[start..])
+            .expect("base64 buffer sized for PNG");
+        out.truncate(start + written);
+        out.extend_from_slice(b"\"}],\"isError\":false}}\n");
+        Ok::<_, image::ImageError>(out)
+    })
+    .await
+    .map_err(|_| error(-32603, "Image encoder unavailable"))?
+    .map_err(|err| error(-32603, err.to_string()))
 }
 
 #[cfg(test)]

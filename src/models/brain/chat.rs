@@ -111,7 +111,7 @@ impl Protocol {
 
 #[derive(Clone)]
 pub(super) struct Chat {
-    motor: super::MotorMode,
+    tools: Arc<Value>,
     protocol: Protocol,
     transport: Transport,
     model: String,
@@ -286,8 +286,25 @@ impl Chat {
                 "Chat completion requires an HTTP endpoint".into(),
             ));
         }
+        let declarations = tools::chat_declarations(motor);
+        let tools = Arc::new(Value::Array(match protocol {
+            Protocol::Anthropic => declarations
+                .into_iter()
+                .map(|tool| {
+                    json!({
+                        "name": tool["name"],
+                        "description": tool["description"],
+                        "input_schema": tool["parameters"],
+                    })
+                })
+                .collect(),
+            _ => declarations
+                .into_iter()
+                .map(|f| json!({"type":"function","function":f}))
+                .collect(),
+        }));
         Ok(Self {
-            motor,
+            tools,
             protocol,
             transport,
             model: profile.model.as_deref().unwrap_or(model).to_owned(),
@@ -304,6 +321,7 @@ impl Chat {
         let mut payload = json!({
             "model":self.model, "stream":true,
             "messages":messages.iter().chain(turn).collect::<Vec<_>>(),
+            "tools":self.tools.as_ref(),
         });
         if let Protocol::DeepSeek(mode) = &self.protocol {
             mode.configure(&mut payload);
@@ -314,16 +332,9 @@ impl Chat {
         {
             payload["reasoning_effort"] = json!(effort);
         }
-        let declarations = tools::chat_declarations(self.motor);
         let request = match self.protocol {
-            Protocol::Anthropic => anthropic::request(&self.transport, payload, declarations),
+            Protocol::Anthropic => anthropic::request(&self.transport, payload),
             _ => {
-                payload["tools"] = Value::Array(
-                    declarations
-                        .into_iter()
-                        .map(|f| json!({"type":"function","function":f}))
-                        .collect(),
-                );
                 let path = if matches!(self.protocol, Protocol::Ollama) {
                     "/api/chat"
                 } else {
@@ -367,7 +378,7 @@ impl Chat {
         has_new_image: bool,
         events: &Events<BrainEvent>,
     ) -> Result<(), ModelError> {
-        let pruned = has_new_image.then(|| {
+        let pruned = (has_new_image && !history.messages.is_empty()).then(|| {
             let mut messages = history.messages.clone();
             self.protocol.prune_images(&mut messages);
             messages

@@ -113,7 +113,13 @@ fn block_level(block: &[i16]) -> (f32, usize) {
     };
     let first = block.iter().take_while(|&&s| s == 0).count();
     let signal = &block[first..=last];
-    let energy: i64 = signal.iter().map(|&s| i64::from(s).pow(2)).sum();
+    let energy: u64 = signal
+        .iter()
+        .map(|&s| {
+            let x = i64::from(s);
+            (x * x) as u64
+        })
+        .sum();
     let rms = (energy as f32 / signal.len() as f32).sqrt();
     (rms, block.len() - last - 1)
 }
@@ -254,35 +260,44 @@ impl Speech for Transcriber {
 // The frozen reqwest feature set omits multipart. Each upload has a fresh
 // boundary, a model field, an optional stream field, and a little-endian PCM WAV.
 fn multipart(boundary: &str, model: &str, pcm: &[i16], stream: bool) -> Vec<u8> {
-    let field =
-        |name: &str| format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"");
-    let mut bytes = format!("{}\r\n\r\n{model}\r\n", field("model")).into_bytes();
-    if stream {
-        bytes.extend(format!("{}\r\n\r\ntrue\r\n", field("stream")).bytes());
-    }
-    bytes.extend(
-        format!(
-            "{}; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
-            field("file")
-        )
-        .bytes(),
-    );
-
     let size = (pcm.len() * 2) as u32;
-    bytes.extend(b"RIFF");
-    bytes.extend((36 + size).to_le_bytes());
-    bytes.extend(b"WAVEfmt ");
-    bytes.extend(16_u32.to_le_bytes());
-    bytes.extend(1_u16.to_le_bytes()); // PCM
-    bytes.extend(1_u16.to_le_bytes()); // mono
-    bytes.extend((RATE as u32).to_le_bytes());
-    bytes.extend((RATE as u32 * 2).to_le_bytes());
-    bytes.extend(2_u16.to_le_bytes());
-    bytes.extend(16_u16.to_le_bytes());
-    bytes.extend(b"data");
-    bytes.extend(size.to_le_bytes());
-    bytes.extend(pcm.iter().flat_map(|s| s.to_le_bytes()));
-    bytes.extend(format!("\r\n--{boundary}--\r\n").bytes());
+    let mut bytes = Vec::with_capacity(pcm.len() * 2 + 256 + boundary.len() * 4 + model.len());
+    let push_field = |buf: &mut Vec<u8>, name: &str| {
+        buf.extend_from_slice(b"--");
+        buf.extend_from_slice(boundary.as_bytes());
+        buf.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+        buf.extend_from_slice(name.as_bytes());
+        buf.push(b'"');
+    };
+    push_field(&mut bytes, "model");
+    bytes.extend_from_slice(b"\r\n\r\n");
+    bytes.extend_from_slice(model.as_bytes());
+    bytes.extend_from_slice(b"\r\n");
+    if stream {
+        push_field(&mut bytes, "stream");
+        bytes.extend_from_slice(b"\r\n\r\ntrue\r\n");
+    }
+    push_field(&mut bytes, "file");
+    bytes.extend_from_slice(b"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n");
+
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + size).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16_u32.to_le_bytes());
+    bytes.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+    bytes.extend_from_slice(&1_u16.to_le_bytes()); // mono
+    bytes.extend_from_slice(&(RATE as u32).to_le_bytes());
+    bytes.extend_from_slice(&(RATE as u32 * 2).to_le_bytes());
+    bytes.extend_from_slice(&2_u16.to_le_bytes());
+    bytes.extend_from_slice(&16_u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&size.to_le_bytes());
+    for &sample in pcm {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    bytes.extend_from_slice(b"\r\n--");
+    bytes.extend_from_slice(boundary.as_bytes());
+    bytes.extend_from_slice(b"--\r\n");
     bytes
 }
 
