@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{ExtendedColorType, RgbaImage, codecs::jpeg::JpegEncoder};
@@ -130,45 +130,52 @@ fn downsample_row_rgba_to_rgba(
     }
 }
 
-/// Fused ROI crop and exact-area downscale for RGBA frames (`dst_w <= roi.w`,
-/// `dst_h <= roi.h`), avoiding any intermediate cropped buffer.
-pub(crate) fn downscale_rgba_roi(
-    frame: &RgbaImage,
-    (roi_x, roi_y, roi_w, roi_h): (u32, u32, u32, u32),
+fn strip_threads(src_pixels: u64, dst_h: u32) -> usize {
+    if src_pixels < 1_500_000 || dst_h < 64 {
+        return 1;
+    }
+    static WORKERS: OnceLock<usize> = OnceLock::new();
+    (*WORKERS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(4)
+    }))
+    .min(dst_h as usize / 32)
+    .max(1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_rgba_strip(
+    raw: &[u8],
+    row_stride: usize,
+    roi_x: usize,
+    roi_y: usize,
+    x_spans: &[Span],
+    y_spans: &[Span],
     dst_w: u32,
     dst_h: u32,
-) -> RgbaImage {
-    debug_assert!(dst_w > 0 && dst_h > 0 && dst_w <= roi_w && dst_h <= roi_h);
-    let x_spans = area_spans(roi_w, dst_w);
-    let y_spans = area_spans(roi_h, dst_h);
-    let row_stride = frame.width() as usize * 4;
-    let raw = frame.as_raw();
+    total_w: u64,
+    half: u64,
+    use_recip: bool,
+    recip: u128,
+    out: &mut [u8],
+) {
     let dst_comps = dst_w as usize * 4;
-
     let mut hrow = vec![0u32; dst_comps];
     let mut vacc = vec![0u64; dst_comps];
     let mut cached_sy = usize::MAX;
-    let mut out = vec![0u8; dst_comps * dst_h as usize];
 
-    let total_w = u64::from(roi_w) * u64::from(roi_h);
-    let half = total_w / 2;
-    let use_recip = total_w < (1u64 << 28);
-    let recip = if use_recip {
-        (1u128 << 64).div_ceil(u128::from(total_w))
-    } else {
-        0
-    };
-
-    for (dy, y_span) in y_spans.iter().enumerate() {
+    for (y_span, dst_row) in y_spans.iter().zip(out.chunks_exact_mut(dst_comps)) {
         vacc.fill(0);
 
         let mut add_row = |sy: usize, wy: u64| {
             if cached_sy != sy {
-                let start = (roi_y as usize + sy) * row_stride;
+                let start = (roi_y + sy) * row_stride;
                 downsample_row_rgba_to_rgba(
                     &raw[start..start + row_stride],
-                    roi_x as usize,
-                    &x_spans,
+                    roi_x,
+                    x_spans,
                     dst_w,
                     &mut hrow,
                 );
@@ -187,7 +194,6 @@ pub(crate) fn downscale_rgba_roi(
             add_row(y_span.last, u64::from(y_span.last_w));
         }
 
-        let dst_row = &mut out[dy * dst_comps..(dy + 1) * dst_comps];
         if use_recip {
             for (dst, &acc) in dst_row.iter_mut().zip(&vacc) {
                 *dst = ((u128::from(acc + half) * recip) >> 64) as u8;
@@ -197,6 +203,96 @@ pub(crate) fn downscale_rgba_roi(
                 *dst = ((acc + half) / total_w) as u8;
             }
         }
+    }
+}
+
+/// Fused ROI crop and exact-area downscale for RGBA frames (`dst_w <= roi.w`,
+/// `dst_h <= roi.h`), avoiding any intermediate cropped buffer.
+pub(crate) fn downscale_rgba_roi(
+    frame: &RgbaImage,
+    (roi_x, roi_y, roi_w, roi_h): (u32, u32, u32, u32),
+    dst_w: u32,
+    dst_h: u32,
+) -> RgbaImage {
+    debug_assert!(dst_w > 0 && dst_h > 0 && dst_w <= roi_w && dst_h <= roi_h);
+    let x_spans = area_spans(roi_w, dst_w);
+    let y_spans = area_spans(roi_h, dst_h);
+    let row_stride = frame.width() as usize * 4;
+    let raw = frame.as_raw();
+    let dst_comps = dst_w as usize * 4;
+    let mut out = vec![0u8; dst_comps * dst_h as usize];
+
+    let total_w = u64::from(roi_w) * u64::from(roi_h);
+    let half = total_w / 2;
+    let use_recip = total_w < (1u64 << 28);
+    let recip = if use_recip {
+        (1u128 << 64).div_ceil(u128::from(total_w))
+    } else {
+        0
+    };
+
+    let threads = strip_threads(total_w, dst_h);
+    if threads == 1 {
+        render_rgba_strip(
+            raw,
+            row_stride,
+            roi_x as usize,
+            roi_y as usize,
+            &x_spans,
+            &y_spans,
+            dst_w,
+            dst_h,
+            total_w,
+            half,
+            use_recip,
+            recip,
+            &mut out,
+        );
+    } else {
+        let rows_per_strip = (dst_h as usize).div_ceil(threads);
+        let x_spans_ref = &x_spans;
+        std::thread::scope(|s| {
+            let mut pairs = y_spans
+                .chunks(rows_per_strip)
+                .zip(out.chunks_mut(rows_per_strip * dst_comps));
+            let first = pairs.next();
+            for (ys, chunk) in pairs {
+                s.spawn(move || {
+                    render_rgba_strip(
+                        raw,
+                        row_stride,
+                        roi_x as usize,
+                        roi_y as usize,
+                        x_spans_ref,
+                        ys,
+                        dst_w,
+                        dst_h,
+                        total_w,
+                        half,
+                        use_recip,
+                        recip,
+                        chunk,
+                    );
+                });
+            }
+            if let Some((ys, chunk)) = first {
+                render_rgba_strip(
+                    raw,
+                    row_stride,
+                    roi_x as usize,
+                    roi_y as usize,
+                    x_spans_ref,
+                    ys,
+                    dst_w,
+                    dst_h,
+                    total_w,
+                    half,
+                    use_recip,
+                    recip,
+                    chunk,
+                );
+            }
+        });
     }
 
     RgbaImage::from_raw(dst_w, dst_h, out).expect("exact RGBA output dimensions")
@@ -218,40 +314,26 @@ pub(in crate::models) fn rgba_to_rgb(frame: &RgbaImage) -> Vec<u8> {
     rgb
 }
 
-/// Exact-area downscale directly from `&RgbaImage` into packed `Rgb8` bytes,
-/// skipping alpha math and avoiding cloning the shared source frame.
-fn downscale_rgba_to_rgb(frame: &RgbaImage, limit: u32) -> (Vec<u8>, u32, u32) {
-    let (src_w, src_h) = frame.dimensions();
-    let max_edge = src_w.max(src_h);
-    if max_edge <= limit {
-        return (rgba_to_rgb(frame), src_w, src_h);
-    }
-
-    let ratio = f64::from(limit) / f64::from(max_edge);
-    let dst_w = ((f64::from(src_w) * ratio).round() as u32).clamp(1, src_w);
-    let dst_h = ((f64::from(src_h) * ratio).round() as u32).clamp(1, src_h);
-
-    let x_spans = area_spans(src_w, dst_w);
-    let y_spans = area_spans(src_h, dst_h);
-    let row_stride = src_w as usize * 4;
-    let raw = frame.as_raw();
+#[allow(clippy::too_many_arguments)]
+fn render_rgb_strip(
+    raw: &[u8],
+    row_stride: usize,
+    x_spans: &[Span],
+    y_spans: &[Span],
+    dst_w: u32,
+    dst_h: u32,
+    total_w: u64,
+    half: u64,
+    use_recip: bool,
+    recip: u128,
+    rgb: &mut [u8],
+) {
     let dst_comps = dst_w as usize * 3;
-
     let mut hrow = vec![0u32; dst_comps];
     let mut vacc = vec![0u64; dst_comps];
     let mut cached_sy = usize::MAX;
-    let mut rgb = vec![0u8; dst_comps * dst_h as usize];
 
-    let total_w = u64::from(src_w) * u64::from(src_h);
-    let half = total_w / 2;
-    let use_recip = total_w < (1u64 << 28);
-    let recip = if use_recip {
-        (1u128 << 64).div_ceil(u128::from(total_w))
-    } else {
-        0
-    };
-
-    for (dy, y_span) in y_spans.iter().enumerate() {
+    for (y_span, dst_row) in y_spans.iter().zip(rgb.chunks_exact_mut(dst_comps)) {
         vacc.fill(0);
 
         let mut add_row = |sy: usize, wy: u64| {
@@ -259,7 +341,7 @@ fn downscale_rgba_to_rgb(frame: &RgbaImage, limit: u32) -> (Vec<u8>, u32, u32) {
                 let start = sy * row_stride;
                 downsample_row_rgba_to_rgb(
                     &raw[start..start + row_stride],
-                    &x_spans,
+                    x_spans,
                     dst_w,
                     &mut hrow,
                 );
@@ -278,7 +360,6 @@ fn downscale_rgba_to_rgb(frame: &RgbaImage, limit: u32) -> (Vec<u8>, u32, u32) {
             add_row(y_span.last, u64::from(y_span.last_w));
         }
 
-        let dst_row = &mut rgb[dy * dst_comps..(dy + 1) * dst_comps];
         if use_recip {
             for (out, &acc) in dst_row.iter_mut().zip(&vacc) {
                 *out = ((u128::from(acc + half) * recip) >> 64) as u8;
@@ -288,6 +369,85 @@ fn downscale_rgba_to_rgb(frame: &RgbaImage, limit: u32) -> (Vec<u8>, u32, u32) {
                 *out = ((acc + half) / total_w) as u8;
             }
         }
+    }
+}
+
+/// Exact-area downscale directly from `&RgbaImage` into packed `Rgb8` bytes,
+/// skipping alpha math and avoiding cloning the shared source frame.
+fn downscale_rgba_to_rgb(frame: &RgbaImage, limit: u32) -> (Vec<u8>, u32, u32) {
+    let (src_w, src_h) = frame.dimensions();
+    let max_edge = src_w.max(src_h);
+    if max_edge <= limit {
+        return (rgba_to_rgb(frame), src_w, src_h);
+    }
+
+    let ratio = f64::from(limit) / f64::from(max_edge);
+    let dst_w = ((f64::from(src_w) * ratio).round() as u32).clamp(1, src_w);
+    let dst_h = ((f64::from(src_h) * ratio).round() as u32).clamp(1, src_h);
+
+    let x_spans = area_spans(src_w, dst_w);
+    let y_spans = area_spans(src_h, dst_h);
+    let row_stride = src_w as usize * 4;
+    let raw = frame.as_raw();
+    let dst_comps = dst_w as usize * 3;
+    let mut rgb = vec![0u8; dst_comps * dst_h as usize];
+
+    let total_w = u64::from(src_w) * u64::from(src_h);
+    let half = total_w / 2;
+    let use_recip = total_w < (1u64 << 28);
+    let recip = if use_recip {
+        (1u128 << 64).div_ceil(u128::from(total_w))
+    } else {
+        0
+    };
+
+    let threads = strip_threads(total_w, dst_h);
+    if threads == 1 {
+        render_rgb_strip(
+            raw, row_stride, &x_spans, &y_spans, dst_w, dst_h, total_w, half, use_recip, recip,
+            &mut rgb,
+        );
+    } else {
+        let rows_per_strip = (dst_h as usize).div_ceil(threads);
+        let x_spans_ref = &x_spans;
+        std::thread::scope(|s| {
+            let mut pairs = y_spans
+                .chunks(rows_per_strip)
+                .zip(rgb.chunks_mut(rows_per_strip * dst_comps));
+            let first = pairs.next();
+            for (ys, chunk) in pairs {
+                s.spawn(move || {
+                    render_rgb_strip(
+                        raw,
+                        row_stride,
+                        x_spans_ref,
+                        ys,
+                        dst_w,
+                        dst_h,
+                        total_w,
+                        half,
+                        use_recip,
+                        recip,
+                        chunk,
+                    );
+                });
+            }
+            if let Some((ys, chunk)) = first {
+                render_rgb_strip(
+                    raw,
+                    row_stride,
+                    x_spans_ref,
+                    ys,
+                    dst_w,
+                    dst_h,
+                    total_w,
+                    half,
+                    use_recip,
+                    recip,
+                    chunk,
+                );
+            }
+        });
     }
 
     (rgb, dst_w, dst_h)
