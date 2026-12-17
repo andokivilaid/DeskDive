@@ -1,6 +1,9 @@
 //! Shared HTTP and image handling for the two visual model roles.
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{ImageEncoder, RgbaImage, codecs::png::PngEncoder};
+use image::{
+    ExtendedColorType, ImageEncoder, RgbaImage,
+    codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder},
+};
 use reqwest::{
     Client, Url,
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
@@ -80,6 +83,7 @@ impl Http {
         let client = Client::builder()
             .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())
+            .tcp_nodelay(true)
             .build()
             .map_err(transport)?;
         Ok(Self {
@@ -173,17 +177,21 @@ fn transport(err: reqwest::Error) -> ModelError {
     ModelError::Transport(err.without_url().to_string())
 }
 
+pub(crate) fn encode_png(frame: &RgbaImage) -> Result<Vec<u8>, image::ImageError> {
+    let (width, height) = frame.dimensions();
+    let capacity = ((width as usize * height as usize) / 2).max(4096);
+    let mut encoded = Vec::with_capacity(capacity);
+    PngEncoder::new_with_quality(&mut encoded, CompressionType::Fast, PngFilterType::Sub)
+        .write_image(frame, width, height, ExtendedColorType::Rgba8)?;
+    Ok(encoded)
+}
+
 pub fn png_url(frame: &RgbaImage) -> Result<String, ModelError> {
-    let mut encoded = Vec::new();
-    PngEncoder::new(&mut encoded)
-        .write_image(
-            frame,
-            frame.width(),
-            frame.height(),
-            image::ExtendedColorType::Rgba8,
-        )
+    const PREFIX: &str = "data:image/png;base64,";
+    let encoded = encode_png(frame)
         .map_err(|_| ModelError::Config("Cannot encode observation as PNG".into()))?;
-    let mut data = String::from("data:image/png;base64,");
+    let mut data = String::with_capacity(PREFIX.len() + encoded.len().div_ceil(3) * 4);
+    data.push_str(PREFIX);
     STANDARD.encode_string(encoded, &mut data);
     Ok(data)
 }

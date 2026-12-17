@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 
@@ -51,11 +53,18 @@ impl Visual {
         // Never serialize Check or forward OS metadata and clipboard digests.
         let before = check.before.frame;
         let after = check.after.frame;
-        let (before, after) = tokio::task::spawn_blocking(move || {
-            Ok::<_, ModelError>((vision::png_url(&before)?, vision::png_url(&after)?))
-        })
-        .await
-        .map_err(|_| ModelError::Unavailable("Image encoder stopped".into()))??;
+        let (before, after) = if Arc::ptr_eq(&before, &after) {
+            let encoded = tokio::task::spawn_blocking(move || vision::png_url(&before))
+                .await
+                .map_err(|_| ModelError::Unavailable("Image encoder stopped".into()))??;
+            (encoded.clone(), encoded)
+        } else {
+            let enc_before = tokio::task::spawn_blocking(move || vision::png_url(&before));
+            let enc_after = tokio::task::spawn_blocking(move || vision::png_url(&after));
+            let (before, after) = tokio::try_join!(enc_before, enc_after)
+                .map_err(|_| ModelError::Unavailable("Image encoder stopped".into()))?;
+            (before?, after?)
+        };
         if matches!(self.policy, Policy::Cloud) {
             let prompt = format!(
                 "Compare the before and after screenshots in that order. Expected effect: {effect:?}. \

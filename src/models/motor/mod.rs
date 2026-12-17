@@ -15,7 +15,7 @@ use crate::desktop::{NormPoint, Observation, Rect};
 mod dexter;
 mod grounding;
 pub(crate) mod telemetry;
-pub(super) mod vision;
+pub(crate) mod vision;
 
 /// A query can also specify absolute desktop pixels as `{"bounds": Rect}`,
 /// or restrict an image request with `{"query": "...", "roi": Rect}`.

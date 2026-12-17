@@ -3,13 +3,12 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use xxhash_rust::xxh3::Xxh3;
 
 use super::{
     Check, Ctx, ModelError, OsPredicate, ProfileConfig, Verdict, Verify,
     motor::{cancellable, vision},
 };
-use crate::desktop::{Observation, Rect};
+use crate::desktop::Rect;
 
 mod visual;
 use visual::{Policy, Visual};
@@ -143,20 +142,19 @@ fn pixel_change(check: &Check, roi: Rect) -> Verdict {
     let Some((x, y, w, h)) = vision::frame_roi(before, roi) else {
         return unknown();
     };
-    let digest = |obs: &Observation| {
-        let mut hash = Xxh3::new();
-        let stride = obs.frame.width() as usize * 4;
-        for row in y..y + h {
+    let changed = if Arc::ptr_eq(&before.frame, &after.frame) {
+        false
+    } else {
+        let stride = before.frame.width() as usize * 4;
+        let row_bytes = w as usize * 4;
+        let before_raw = before.frame.as_raw();
+        let after_raw = after.frame.as_raw();
+        (y..y + h).any(|row| {
             let offset = row as usize * stride + x as usize * 4;
-            hash.update(&obs.frame.as_raw()[offset..offset + w as usize * 4]);
-        }
-        hash.digest()
+            before_raw[offset..offset + row_bytes] != after_raw[offset..offset + row_bytes]
+        })
     };
-    verdict(
-        digest(before) != digest(after),
-        "Region changed",
-        "Region did not change",
-    )
+    verdict(changed, "Region changed", "Region did not change")
 }
 
 #[cfg(test)]

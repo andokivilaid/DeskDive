@@ -2,7 +2,6 @@
 use std::collections::VecDeque;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -410,9 +409,10 @@ async fn screenshot(mut header: Envelope, observation: Observation) -> Result<Va
     let frame = observation.frame;
     let (width, height) = frame.dimensions();
     let data = tokio::task::spawn_blocking(move || {
-        let mut png = Vec::new();
-        PngEncoder::new(&mut png).write_image(&frame, width, height, ExtendedColorType::Rgba8)?;
-        Ok::<_, image::ImageError>(STANDARD.encode(png))
+        let png = crate::models::motor::vision::encode_png(&frame)?;
+        let mut encoded = String::with_capacity(png.len().div_ceil(3) * 4);
+        STANDARD.encode_string(&png, &mut encoded);
+        Ok::<_, image::ImageError>(encoded)
     })
     .await
     .map_err(|_| error(-32603, "Image encoder unavailable"))?
