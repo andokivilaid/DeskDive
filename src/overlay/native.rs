@@ -406,6 +406,7 @@ struct Hud<S> {
     animation: Animation,
     canvas: Option<Canvas>,
     pill: Option<Pixmap>,
+    pill_frame: Option<Pixmap>,
     started: Instant,
     next_frame: Instant,
     transient: bool,
@@ -469,6 +470,7 @@ impl<S: Surfaces> Hud<S> {
             animation: Animation::default(),
             canvas: None,
             pill: None,
+            pill_frame: None,
             started: Instant::now(),
             next_frame: Instant::now(),
             transient: false,
@@ -699,7 +701,11 @@ impl<S: Surfaces> Hud<S> {
                     || old.shapes != scene.shapes
             });
         if full {
-            self.canvas = Some(Canvas::new(self.renderer.annotations(&scene, workspace)?));
+            if let Some(canvas) = &mut self.canvas {
+                canvas.reset(&mut self.renderer, &scene, workspace)?;
+            } else {
+                self.canvas = Some(Canvas::new(self.renderer.annotations(&scene, workspace)?));
+            }
         }
         if authoritative {
             self.desired_editing = scene.pill == PillState::Editing;
@@ -761,6 +767,7 @@ impl<S: Surfaces> Hud<S> {
                 self.renderer
                     .pill(state, layout, text, self.animation.phase())?,
             );
+            self.pill_frame = None;
         }
         let partial = self.windows.supports_partial_canvas_updates();
         let mut cues = self.animation.cues(now, partial);
@@ -776,21 +783,24 @@ impl<S: Surfaces> Hud<S> {
         let canvas = self.canvas.as_mut().unwrap();
         let damage = canvas.update(&mut self.renderer, cues, self.workspace, layout);
         let pill = self.pill.as_ref().unwrap();
-        let animated = pulse.then(|| {
-            render::breathe(
+        let pill_out = if pulse {
+            render::breathe_into(
+                &mut self.pill_frame,
                 pill,
                 layout,
                 *state == PillState::Listening,
                 now.saturating_duration_since(self.started).as_secs_f32(),
             )
-        });
+        } else {
+            pill
+        };
         if full || repaint || pulse || !damage.is_empty() {
             self.windows.draw_update(DrawUpdate {
                 canvas: (full || !damage.is_empty()).then_some(&canvas.pixels),
                 damage: (!full).then_some(&damage),
                 workspace: self.workspace,
                 pill_bounds: layout.bounds,
-                pill: animated.as_ref().unwrap_or(pill),
+                pill: pill_out,
                 pill_dirty: repaint || pulse,
                 pill_damage: (pulse && !repaint).then_some(layout.orb),
             })?;

@@ -114,6 +114,13 @@ fn arrow(a: (f32, f32), b: (f32, f32)) -> Option<Path> {
     p.finish()
 }
 
+/// Exact equivalent of `(v + 127) / 255` for all `v` in `0..=65_025` without division.
+#[inline]
+fn div255(v: u32) -> u8 {
+    let t = v + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
 impl Renderer {
     pub(super) fn new() -> Self {
         Self {
@@ -157,26 +164,48 @@ impl Renderer {
             .next()
             .map_or(0, |r| r.line_w.ceil() as i32);
         let (pw, ph) = (pixels.width() as i32, pixels.height() as i32);
+        let (bw, bh) = (b.width as i32, b.height as i32);
+        let stride = pw as usize;
         let dst = pixels.data_mut();
         buffer.draw(&mut self.fonts, &mut self.cache, color, |x, y, w, h, c| {
-            for py in y..y + h as i32 {
-                for px in x..x + w as i32 {
-                    let (dx, dy) = (b.x + px, b.y + py);
-                    if px < 0
-                        || py < 0
-                        || px >= b.width as i32
-                        || py >= b.height as i32
-                        || !(0..pw).contains(&dx)
-                        || !(0..ph).contains(&dy)
-                    {
-                        continue;
+            let alpha = u32::from(c.a());
+            if alpha == 0 {
+                return;
+            }
+            let x0 = x.max(0).max(-b.x);
+            let x1 = (x + w as i32).min(bw).min(pw - b.x);
+            let y0 = y.max(0).max(-b.y);
+            let y1 = (y + h as i32).min(bh).min(ph - b.y);
+            if x0 >= x1 || y0 >= y1 {
+                return;
+            }
+            let (sr, sg, sb) = (c.r(), c.g(), c.b());
+            if alpha == 255 {
+                let solid = [sr, sg, sb, 255];
+                for py in y0..y1 {
+                    let row = (b.y + py) as usize * stride;
+                    for px in x0..x1 {
+                        let i = 4 * (row + (b.x + px) as usize);
+                        dst[i..i + 4].copy_from_slice(&solid);
                     }
-                    let i = 4 * (dy as usize * pw as usize + dx as usize);
-                    let alpha = u32::from(c.a());
-                    for (d, s) in dst[i..i + 4].iter_mut().zip([c.r(), c.g(), c.b(), 255]) {
-                        *d = ((u32::from(s) * alpha + u32::from(*d) * (255 - alpha) + 127) / 255)
-                            as u8;
-                    }
+                }
+                return;
+            }
+            let inv = 255 - alpha;
+            let (ra, ga, ba, aa) = (
+                u32::from(sr) * alpha,
+                u32::from(sg) * alpha,
+                u32::from(sb) * alpha,
+                255 * alpha,
+            );
+            for py in y0..y1 {
+                let row = (b.y + py) as usize * stride;
+                for px in x0..x1 {
+                    let i = 4 * (row + (b.x + px) as usize);
+                    dst[i] = div255(ra + u32::from(dst[i]) * inv);
+                    dst[i + 1] = div255(ga + u32::from(dst[i + 1]) * inv);
+                    dst[i + 2] = div255(ba + u32::from(dst[i + 2]) * inv);
+                    dst[i + 3] = div255(aa + u32::from(dst[i + 3]) * inv);
                 }
             }
         });
@@ -207,6 +236,16 @@ impl Renderer {
         workspace: Rect,
     ) -> Result<Pixmap, OverlayError> {
         let mut canvas = raster(workspace)?;
+        self.draw_annotations(&mut canvas, scene, workspace)?;
+        Ok(canvas)
+    }
+
+    pub(super) fn draw_annotations(
+        &mut self,
+        canvas: &mut Pixmap,
+        scene: &Scene,
+        workspace: Rect,
+    ) -> Result<(), OverlayError> {
         // Annotation sizes and coordinates are physical desktop pixels.
         let pos = |p: NormPoint| -> Result<_, OverlayError> {
             let (x, y) = p
@@ -246,10 +285,10 @@ impl Renderer {
                         height: 32,
                     };
                     if let Some(bg) = rounded(b, 8.0) {
-                        fill(&mut canvas, &bg, DARK);
-                        outline(&mut canvas, &bg);
+                        fill(canvas, &bg, DARK);
+                        outline(canvas, &bg);
                         self.text(
-                            &mut canvas,
+                            canvas,
                             inset(b, 8, 0),
                             text,
                             INK,
@@ -261,9 +300,9 @@ impl Renderer {
                 }
             }
             .ok_or_else(|| OverlayError::Backend("annotation path".into()))?;
-            outline(&mut canvas, &path);
+            outline(canvas, &path);
         }
-        Ok(canvas)
+        Ok(())
     }
 
     pub(super) fn pill(
@@ -451,8 +490,7 @@ impl HudPhase {
     }
 }
 
-pub(super) fn breathe(base: &Pixmap, layout: &PillLayout, listening: bool, elapsed: f32) -> Pixmap {
-    let mut p = base.clone();
+fn draw_breathe(p: &mut Pixmap, layout: &PillLayout, listening: bool, elapsed: f32) {
     let s = layout.scale;
     let amplitude = 0.5 - 0.5 * (elapsed * std::f32::consts::TAU / 2.).cos();
     let color = if listening {
@@ -465,8 +503,49 @@ pub(super) fn breathe(base: &Pixmap, layout: &PillLayout, listening: bool, elaps
         layout.orb.y as f32 + 18. * s,
         (10. + 5. * amplitude) * s,
     ) {
-        fill(&mut p, &circle, alpha(color, 0.08 + 0.17 * amplitude));
+        fill(p, &circle, alpha(color, 0.08 + 0.17 * amplitude));
     }
+}
+
+/// Reuse `scratch` across animation frames, restoring only the small orb
+/// bounding box from `base` instead of cloning the full pill pixmap every tick.
+pub(super) fn breathe_into<'a>(
+    scratch: &'a mut Option<Pixmap>,
+    base: &Pixmap,
+    layout: &PillLayout,
+    listening: bool,
+    elapsed: f32,
+) -> &'a Pixmap {
+    let reuse = scratch
+        .as_ref()
+        .is_some_and(|buf| buf.width() == base.width() && buf.height() == base.height());
+    let dst = if reuse {
+        let buf = scratch.as_mut().unwrap();
+        let w = base.width() as usize;
+        let h = base.height() as usize;
+        let x0 = (layout.orb.x.saturating_sub(2)).max(0) as usize;
+        let y0 = (layout.orb.y.saturating_sub(2)).max(0) as usize;
+        let x1 = (x0 + layout.orb.width as usize + 4).min(w);
+        let y1 = (y0 + layout.orb.height as usize + 4).min(h);
+        let src_px = base.pixels();
+        let dst_px = buf.pixels_mut();
+        for y in y0..y1 {
+            let start = y * w + x0;
+            let end = y * w + x1;
+            dst_px[start..end].copy_from_slice(&src_px[start..end]);
+        }
+        buf
+    } else {
+        scratch.insert(base.clone())
+    };
+    draw_breathe(dst, layout, listening, elapsed);
+    dst
+}
+
+#[cfg(test)]
+fn breathe(base: &Pixmap, layout: &PillLayout, listening: bool, elapsed: f32) -> Pixmap {
+    let mut p = base.clone();
+    draw_breathe(&mut p, layout, listening, elapsed);
     p
 }
 
@@ -688,4 +767,50 @@ pub(super) fn halo(
         },
         patch,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn div255_matches_rounded_division_exhaustively() {
+        for v in 0..=255 * 255 {
+            assert_eq!(div255(v), ((v + 127) / 255) as u8, "mismatch at {v}");
+        }
+    }
+
+    #[test]
+    fn breathe_into_matches_full_clone_across_frames() {
+        let workspace = Rect {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        let scene = Scene {
+            revision: 1,
+            bounds: workspace,
+            shapes: vec![],
+            pill: PillState::Running,
+        };
+        let layout = PillLayout::with_options(
+            &scene,
+            workspace,
+            HudOptions {
+                top_offset: DEFAULT_TOP_OFFSET,
+                scale: Some(2.0),
+            },
+        );
+        let mut renderer = Renderer::new();
+        let base = renderer
+            .pill(&scene.pill, &layout, "Click the submit button", None)
+            .unwrap();
+        let mut scratch = None;
+        for elapsed in [0.0f32, 0.25, 0.75, 1.0, 1.5, 2.0] {
+            let expected = breathe(&base, &layout, false, elapsed);
+            let actual = breathe_into(&mut scratch, &base, &layout, false, elapsed);
+            assert_eq!(actual.data(), expected.data(), "elapsed={elapsed}");
+        }
+    }
 }

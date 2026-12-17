@@ -190,6 +190,31 @@ impl Canvas {
         }
     }
 
+    pub(super) fn reset(
+        &mut self,
+        renderer: &mut Renderer,
+        scene: &Scene,
+        workspace: Rect,
+    ) -> ResultOf<()> {
+        if self.base.width() == workspace.width && self.base.height() == workspace.height {
+            self.base.data_mut().fill(0);
+            renderer.draw_annotations(&mut self.base, scene, workspace)?;
+            if scene.shapes.is_empty() {
+                self.pixels.data_mut().fill(0);
+            } else {
+                self.pixels.data_mut().copy_from_slice(self.base.data());
+            }
+            self.previous.clear();
+            self.cues = Cues::default();
+            self.under_cursor = None;
+            self.geometry = None;
+            Ok(())
+        } else {
+            *self = Self::new(renderer.annotations(scene, workspace)?);
+            Ok(())
+        }
+    }
+
     pub(super) fn update(
         &mut self,
         renderer: &mut Renderer,
