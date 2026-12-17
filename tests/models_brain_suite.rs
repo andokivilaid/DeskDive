@@ -3173,9 +3173,11 @@ fn live_defers_tool_result_until_cancellation_behind_transcription_is_processed(
     });
 }
 
-/// The owner queues a typed command before its screenshot. Gemini must get the
-/// screenshot first, and a turn that ends on an unanswered tool call is not
-/// finished until that call's response has produced a later turn.
+/// The owner queues a typed command before its screenshot. Gemini gets the
+/// screenshot and text atomically in one `clientContent` turn (avoiding the
+/// server race between `realtimeInput.video` and `realtimeInput.text`), a turn
+/// ending on an unanswered tool call stays open until the response turn
+/// completes, and a post-action screenshot rides inside `toolResponse.parts`.
 #[tokio::test]
 async fn gemini_live_sends_typed_text_after_its_screenshot_and_waits_for_tool_turns() {
     let listener = bind().await;
@@ -3188,8 +3190,11 @@ async fn gemini_live_sends_typed_text_after_its_screenshot_and_waits_for_tool_tu
         event = events.next() => panic!("unexpected event: {event:?}"),
         ws = async {
             let mut ws = live_server(&listener, true).await;
-            assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
-            assert_eq!(receive(&mut ws).await["realtimeInput"]["text"], "go");
+            let turn = receive(&mut ws).await;
+            assert_eq!(turn["clientContent"]["turnComplete"], true);
+            let parts = turn["clientContent"]["turns"][0]["parts"].as_array().unwrap();
+            assert_eq!(parts[0]["inlineData"]["mimeType"], "image/jpeg");
+            assert_eq!(parts[1]["text"], "go");
             ws
         } => ws,
     };
@@ -3210,6 +3215,7 @@ async fn gemini_live_sends_typed_text_after_its_screenshot_and_waits_for_tool_tu
         "a turn waiting on a tool response must not finish"
     );
     tx.unbounded_send(tool_result("a")).unwrap();
+    tx.unbounded_send(frame(12, 8, 8)).unwrap();
     let client = tokio::spawn(async move {
         let mut seen = Vec::new();
         while let Some(event) = events.try_next().await.unwrap() {
@@ -3221,10 +3227,10 @@ async fn gemini_live_sends_typed_text_after_its_screenshot_and_waits_for_tool_tu
         }
         seen
     });
-    assert_eq!(
-        receive(&mut ws).await["toolResponse"]["functionResponses"][0]["id"],
-        "a"
-    );
+    let reply = receive(&mut ws).await;
+    let response = &reply["toolResponse"]["functionResponses"][0];
+    assert_eq!(response["id"], "a");
+    assert_eq!(response["parts"][0]["inlineData"]["mimeType"], "image/jpeg");
     send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
     assert_eq!(client.await.unwrap(), [BrainEvent::Finished]);
     drop(tx);

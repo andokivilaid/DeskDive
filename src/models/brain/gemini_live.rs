@@ -105,7 +105,9 @@ impl Live {
             // an already-readable cancellation must settle before a queued local
             // tool response consumes its pending ID. Service one incoming item,
             // forward non-tool input so Audio/EOF cannot starve, and yield.
-            while ready_frame.is_some() || !session.deferred_tools.is_empty() {
+            while ready_frame.is_some()
+                || (!session.deferred_tools.is_empty() && session.encoding.is_empty())
+            {
                 if let Some(incoming) =
                     tokio::task::unconstrained(receive(&mut socket)).now_or_never()
                 {
@@ -123,7 +125,9 @@ impl Live {
                         && let Some(item) = tokio::task::unconstrained(input.next()).now_or_never()
                     {
                         let eligible = ready_frame.is_none()
-                            && (Instant::now() >= next_frame || session.text_deadline.is_some());
+                            && (Instant::now() >= next_frame
+                                || session.text_deadline.is_some()
+                                || !session.deferred_tools.is_empty());
                         session
                             .handle_input(
                                 &mut input,
@@ -138,22 +142,62 @@ impl Live {
                     tokio::task::consume_budget().await;
                     continue;
                 }
-                while let Some((command_id, result)) = session.deferred_tools.pop_front() {
-                    session
-                        .send_input(&mut socket, BrainInput::ToolResult { command_id, result })
+                if !session.deferred_tools.is_empty() && !session.encoding.is_empty() {
+                    break;
+                }
+                if !session.deferred_tools.is_empty() {
+                    let mut responses = Vec::with_capacity(session.deferred_tools.len());
+                    while let Some((command_id, result)) = session.deferred_tools.pop_front() {
+                        if let Some((name, _)) = session.pending.remove(&command_id) {
+                            responses.push(json!({
+                                "id": command_id,
+                                "name": name,
+                                "response": {"result": media::tool_result(result)}
+                            }));
+                        }
+                    }
+                    if let Some(last) = responses.last_mut() {
+                        if let Some((id, revision, result)) = ready_frame.take() {
+                            let data = result?;
+                            last["parts"] =
+                                json!([{"inlineData":{"mimeType":"image/jpeg","data":data}}]);
+                            next_frame = Instant::now() + Duration::from_secs(1);
+                            session.scene.observation_id = Some(id);
+                            session.scene.revision = revision;
+                        }
+                        send(
+                            &mut socket,
+                            json!({"toolResponse":{"functionResponses":responses}}),
+                        )
                         .await?;
+                        session.awaiting_turn = true;
+                    }
                 }
                 if let Some((id, revision, result)) = ready_frame.take() {
                     let data = result?;
-                    const PREFIX: &str =
-                        r#"{"realtimeInput":{"video":{"mimeType":"image/jpeg","data":""#;
-                    const SUFFIX: &str = r#""}}}"#;
-                    let mut payload =
-                        String::with_capacity(PREFIX.len() + data.len() + SUFFIX.len());
-                    payload.push_str(PREFIX);
-                    payload.push_str(&data);
-                    payload.push_str(SUFFIX);
-                    send_raw(&mut socket, payload).await?;
+                    if !session.deferred_text.is_empty() {
+                        session.text_deadline = None;
+                        let mut parts = Vec::with_capacity(1 + session.deferred_text.len());
+                        parts.push(json!({"inlineData":{"mimeType":"image/jpeg","data":data}}));
+                        while let Some(text) = session.deferred_text.pop_front() {
+                            parts.push(json!({"text":text}));
+                        }
+                        send(
+                            &mut socket,
+                            json!({"clientContent":{"turns":[{"role":"user","parts":parts}],"turnComplete":true}}),
+                        )
+                        .await?;
+                    } else {
+                        const PREFIX: &str =
+                            r#"{"realtimeInput":{"video":{"mimeType":"image/jpeg","data":""#;
+                        const SUFFIX: &str = r#""}}}"#;
+                        let mut payload =
+                            String::with_capacity(PREFIX.len() + data.len() + SUFFIX.len());
+                        payload.push_str(PREFIX);
+                        payload.push_str(&data);
+                        payload.push_str(SUFFIX);
+                        send_raw(&mut socket, payload).await?;
+                    }
                     next_frame = Instant::now() + Duration::from_secs(1);
                     session.scene.observation_id = Some(id);
                     session.scene.revision = revision;
@@ -215,7 +259,10 @@ impl Live {
                     }
                 }
                 item = input.next(), if open => {
-                    let eligible = ready_frame.is_none() && (Instant::now() >= next_frame || session.text_deadline.is_some());
+                    let eligible = ready_frame.is_none()
+                        && (Instant::now() >= next_frame
+                            || session.text_deadline.is_some()
+                            || !session.deferred_tools.is_empty());
                     session
                         .handle_input(
                             &mut input,
@@ -452,6 +499,36 @@ impl Session {
             }
             Some(BrainInput::ToolResult { command_id, result }) => {
                 self.deferred_tools.push_back((command_id, result));
+                if self.latest.is_some() && !self.frame_pending() {
+                    self.admit_latest();
+                } else {
+                    while *open && !self.frame_pending() && self.latest.is_none() {
+                        match tokio::task::unconstrained(input.next()).now_or_never() {
+                            None => break,
+                            Some(None) => {
+                                *open = false;
+                                self.input_closed = true;
+                                break;
+                            }
+                            Some(Some(BrainInput::Observation {
+                                observation,
+                                scene_revision,
+                            })) => {
+                                self.latest = Some((observation, scene_revision));
+                                self.admit_latest();
+                                break;
+                            }
+                            Some(Some(BrainInput::ToolResult { command_id, result })) => {
+                                self.deferred_tools.push_back((command_id, result));
+                            }
+                            Some(Some(BrainInput::Text(text))) => self.defer_text(text),
+                            Some(Some(other)) => {
+                                self.send_after_text(socket, other).await?;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             Some(BrainInput::Text(text)) => {
                 self.defer_text(text);
