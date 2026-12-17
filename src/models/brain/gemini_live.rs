@@ -506,7 +506,10 @@ impl Session {
                 if self.latest.is_some() && !self.frame_pending() {
                     self.admit_latest();
                 } else {
-                    while *open && !self.frame_pending() && self.latest.is_none() {
+                    for _ in 0..MAX_COALESCED_OBSERVATIONS {
+                        if !*open || self.frame_pending() || self.latest.is_some() {
+                            break;
+                        }
                         match tokio::task::unconstrained(input.next()).now_or_never() {
                             None => break,
                             Some(None) => {
@@ -539,7 +542,10 @@ impl Session {
                 if self.latest.is_some() && !self.frame_pending() {
                     self.admit_latest();
                 } else {
-                    while *open && !self.frame_pending() && self.latest.is_none() {
+                    for _ in 0..MAX_COALESCED_OBSERVATIONS {
+                        if !*open || self.frame_pending() || self.latest.is_some() {
+                            break;
+                        }
                         match tokio::task::unconstrained(input.next()).now_or_never() {
                             None => break,
                             Some(None) => {
