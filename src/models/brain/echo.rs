@@ -6,6 +6,12 @@ use tokio::time::Instant;
 const ECHO_TAIL: Duration = Duration::from_millis(150);
 const VOICE_HOLD: Duration = Duration::from_millis(400);
 const SILENCE_POWER: f64 = 64.0 * 64.0;
+const MIN_VOICE_POWER: f64 = 256.0 * 256.0;
+const INITIAL_THRESHOLD: f64 = 0.5625;
+const MIN_COUPLING: f64 = 0.015;
+const MAX_COUPLING: f64 = 0.50;
+const BARGE_IN_MARGIN: f64 = 3.0;
+const CALIBRATION_CHUNKS: u32 = 4;
 const MAX_CHUNKS: usize = 1024;
 
 #[derive(Default)]
@@ -13,6 +19,8 @@ pub(super) struct EchoGate {
     playback: VecDeque<Chunk>,
     tail_end: Option<Instant>,
     voice_until: Option<Instant>,
+    coupling: Option<f64>,
+    calibration_chunks: u32,
 }
 
 struct Chunk {
@@ -77,18 +85,39 @@ impl EchoGate {
             .fold(0.0, f64::max)
     }
 
+    fn threshold(&self, speaker: f64) -> f64 {
+        let ratio = if self.calibration_chunks >= CALIBRATION_CHUNKS {
+            (self.coupling.unwrap_or(INITIAL_THRESHOLD) * BARGE_IN_MARGIN).min(INITIAL_THRESHOLD)
+        } else {
+            INITIAL_THRESHOLD
+        };
+        (speaker * ratio).max(MIN_VOICE_POWER)
+    }
+
     pub fn microphone(&mut self, pcm: &[i16]) -> bool {
         let now = Instant::now();
         let speaker = self.speaker_power(now);
         if speaker < SILENCE_POWER {
             return true;
         }
-        // Require a distinct near-end signal (1.5x speaker RMS) during playback.
-        // The server must still signal speech before we emit a barge-in.
-        if power(pcm) > speaker * 2.25 {
+        let mic = power(pcm);
+        let threshold = self.threshold(speaker);
+        // Require a distinct near-end signal above the measured acoustic echo
+        // floor during playback. The server still decides when to interrupt.
+        if mic > threshold {
             self.voice_until = Some(now + VOICE_HOLD);
             return true;
         }
+        if self.voice_until.is_some_and(|end| now < end) {
+            // Keep passing mid-word syllables during an active barge-in phrase.
+            return mic >= MIN_VOICE_POWER;
+        }
+        let sample = (mic / speaker).clamp(MIN_COUPLING, MAX_COUPLING);
+        self.coupling = Some(match self.coupling {
+            Some(prev) => prev * 0.75 + sample * 0.25,
+            None => sample,
+        });
+        self.calibration_chunks = self.calibration_chunks.saturating_add(1);
         false
     }
 
@@ -165,5 +194,20 @@ mod tests {
         tokio::time::advance(Duration::from_millis(2_550)).await;
         assert!(!gate.allows_activity());
         assert!(!gate.microphone(&[512; 320]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn adapts_to_low_echo_coupling_for_normal_volume_barge_in() {
+        let mut gate = EchoGate::default();
+        gate.speaker(&[4000; 24_000]);
+        // Simulate 4 chunks of quiet headphone/low-volume playback leakage.
+        for _ in 0..4 {
+            assert!(!gate.microphone(&[80; 320]));
+        }
+        // Normal speaking voice (1200 RMS vs 4000 digital speaker) now passes.
+        assert!(gate.microphone(&[1200; 320]));
+        assert!(gate.allows_activity());
+        // Softer mid-word syllable continues during the barge-in hold window.
+        assert!(gate.microphone(&[350; 320]));
     }
 }

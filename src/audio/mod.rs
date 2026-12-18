@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use futures::{future::BoxFuture, stream::BoxStream};
 use thiserror::Error;
@@ -9,6 +9,8 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::LinuxAudio;
 
+#[cfg(target_os = "macos")]
+mod macos_vpio;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod native;
 #[cfg(any(test, target_os = "macos", target_os = "windows"))]
@@ -18,6 +20,7 @@ mod mock;
 pub use mock::MockAudio;
 
 const QUEUE_DEPTH: usize = 8;
+const CAPTURE_QUEUE_DEPTH: usize = 64;
 const CAPTURE_SAMPLES: usize = 320;
 
 fn capture_stream(
@@ -34,7 +37,11 @@ pub fn platform_audio() -> Result<Arc<dyn AudioBackend>, AudioError> {
     {
         Ok(Arc::new(LinuxAudio::new()))
     }
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Arc::new(macos_vpio::VpioAudio::default()))
+    }
+    #[cfg(target_os = "windows")]
     {
         Ok(Arc::new(native::CpalAudio::default()))
     }
@@ -50,6 +57,14 @@ pub trait AudioBackend: Send + Sync {
     /// Discard both queued and currently playing samples on interruption.
     fn flush_playback(&self) -> BoxFuture<'_, Result<(), AudioError>>;
     fn is_playing(&self) -> bool;
+    /// Resolves when queued or hardware-buffered playback finishes draining.
+    fn wait_playback_drained(&self) -> BoxFuture<'static, ()> {
+        Box::pin(tokio::time::sleep(Duration::from_millis(10)))
+    }
+    /// True when capture already applies OS/hardware acoustic echo cancellation.
+    fn has_hardware_aec(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Error)]

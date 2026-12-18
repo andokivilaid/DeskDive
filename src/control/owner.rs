@@ -39,11 +39,13 @@ async fn next_work(
     job: &mut Option<Job>,
     speech: &mut Option<Microphone>,
     has_pending: bool,
+    preparing_voice: bool,
 ) -> TurnWork {
     let has_job = job.is_some();
     let busy = has_job || playback.is_some() || has_pending;
     let has_dialogue = dialogue.is_some();
-    let speech_ready = speech.is_some() && !has_pending && (!has_job || has_dialogue);
+    let speech_ready =
+        speech.is_some() && !has_pending && (!has_job || has_dialogue || preparing_voice);
     let audio_sink = dialogue
         .as_ref()
         .filter(|_| playback.is_some() && speech_ready)
@@ -123,6 +125,9 @@ pub(super) struct Owner {
     has_partial: bool,
     review_observation: Option<u64>,
     instant_turn: bool,
+    preparing_voice: bool,
+    preparing_audio: VecDeque<Vec<i16>>,
+    refresh_capture: Option<BoxFuture<'static, Result<Observation, DesktopError>>>,
     audio_queue: VecDeque<Vec<i16>>,
     dialogue: Option<Dialogue>,
     speech: Option<Microphone>,
@@ -137,6 +142,9 @@ impl Owner {
         audio: Option<Arc<dyn AudioBackend>>,
         models: ModelBundle,
     ) -> Self {
+        models
+            .brain
+            .set_hardware_aec(audio.as_ref().is_some_and(|a| a.has_hardware_aec()));
         Self {
             events: broadcast::channel(256).0,
             status: ControlStatus {
@@ -168,6 +176,9 @@ impl Owner {
             has_partial: false,
             review_observation: None,
             instant_turn: false,
+            preparing_voice: false,
+            preparing_audio: VecDeque::new(),
+            refresh_capture: None,
             audio_queue: VecDeque::new(),
             dialogue: None,
             speech: None,
@@ -195,7 +206,12 @@ impl Owner {
                 .pending
                 .as_ref()
                 .map(|review| review.prompt.deadline)
-                .or_else(|| self.dialogue.as_ref().map(|brain| brain.deadline));
+                .or_else(|| {
+                    self.dialogue
+                        .as_ref()
+                        .filter(|brain| !brain.idle_listening)
+                        .map(|brain| brain.deadline)
+                });
             let backlogged = self.dialogue.as_ref().and_then(Dialogue::backlogged);
             let has_pending = self.pending.is_some();
             let can_request = self.job.is_none();
@@ -230,6 +246,7 @@ impl Owner {
                     &mut self.job,
                     &mut self.speech,
                     has_pending,
+                    self.preparing_voice,
                 ), if has_work => match work {
                     TurnWork::Dialogue(event) => self.brain_event(event).await,
                     TurnWork::Playback(result) => {
@@ -283,7 +300,18 @@ impl Owner {
                     }
                     None => break,
                 },
-                _ = tokio::time::sleep(Duration::from_millis(50)), if draining_audio => {}
+                refresh = async { self.refresh_capture.as_mut().unwrap().await },
+                    if self.refresh_capture.is_some() => {
+                    self.refresh_capture = None;
+                    if let Ok(observation) = refresh {
+                        self.push_live_observation(observation);
+                    }
+                }
+                _ = async {
+                    if let Some(audio) = &self.audio {
+                        audio.wait_playback_drained().await;
+                    }
+                }, if draining_audio => {}
             }
         }
         let _ = self.interrupt(Terminated).await;
@@ -309,6 +337,9 @@ impl Owner {
             }
             Control::Resume(reply) => {
                 let _ = reply.send(self.resume().await);
+            }
+            Control::Reset(reply) => {
+                let _ = reply.send(self.reset_session().await);
             }
             Control::Interrupt(envelope, update, reply) => {
                 self.submit(envelope, update, reply.into()).await;
@@ -383,7 +414,13 @@ impl Owner {
             } => pressed && !on_overlay,
             InputKind::Scroll { delta } => delta != 0,
         };
-        if takeover && (running || self.status.state == Reviewing) {
+        // In persistent voice chat, moving the mouse or typing while only
+        // talking/listening (no desktop job or review active) must not pause
+        // the session. Double-Escape always stops immediately.
+        let acting = !self.models.capabilities.persistent_dialogue
+            || self.job.is_some()
+            || self.pending.is_some();
+        if takeover && ((running && acting) || self.status.state == Reviewing) {
             let _ = self.interrupt(Paused).await;
         }
     }
@@ -408,6 +445,20 @@ impl Owner {
         Ok(())
     }
 
+    async fn reset_session(&mut self) -> Result<(), ControlError> {
+        if self.status.state == Reviewing {
+            return Err(ControlError::Blocked(Reviewing));
+        }
+        let old_session = self.status.session_id.clone();
+        self.models.brain.close_idle(&old_session);
+        self.interrupt(Ready).await?;
+        self.status.session_id = Uuid::new_v4().to_string();
+        self.last_escape = None;
+        self.listen();
+        self.present().await?;
+        Ok(())
+    }
+
     fn retire_generation(&mut self) {
         self.partial(String::new());
         self.repeats.reset();
@@ -415,6 +466,9 @@ impl Owner {
         self.hud_command = None;
         self.review_observation = None;
         self.instant_turn = false;
+        self.preparing_voice = false;
+        self.preparing_audio.clear();
+        self.refresh_capture = None;
         self.audio_queue.clear();
         self.takeover_until = None;
         self.token.cancel();
@@ -438,6 +492,9 @@ impl Owner {
         let leaving_running = self.status.state == Running && state == Listening;
         self.overlay.invalidate_feedback(self.status.generation_id);
         self.retire_generation();
+        if matches!(state, Paused | Terminated) {
+            self.models.brain.close_idle(&self.status.session_id);
+        }
         self.status.scene_revision += 1;
         self.status.state = state;
         self.status.review_id = None;
@@ -550,6 +607,7 @@ impl Owner {
     async fn complete(&mut self, completion: Completion) {
         match completion {
             Completion::Prompt(reply, result) => {
+                self.preparing_voice = false;
                 if let Ok(BrainInput::Text(text)) = &result {
                     let caps = self.desktop.capabilities();
                     let active = self.last.as_ref().and_then(|o| o.active_window.as_ref());

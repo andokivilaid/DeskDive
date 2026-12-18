@@ -55,6 +55,7 @@ pub fn build(profile: &ProfileConfig, api_key: Option<&str>) -> Result<ModelBund
             brain_video: true,
             continuous_motor: true,
             visual_verification: true,
+            persistent_dialogue: false,
         },
     })
 }

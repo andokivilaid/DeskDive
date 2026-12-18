@@ -2108,6 +2108,7 @@ async fn duplex_speech_keeps_bounded_deadline_and_passthrough_ignores_idle_deadl
             api_key_env: None,
             thinking: None,
             reasoning_effort: None,
+            voice: None,
         },
         None,
     )
@@ -4540,4 +4541,191 @@ async fn coordinate_free_action_survives_a_newer_frame_but_pointer_action_does_n
             .await,
         Ok(ResultMsg::Nack { .. })
     ));
+}
+
+#[tokio::test]
+async fn spoken_audio_during_prepare_brain_capture_is_buffered_and_forwarded() {
+    struct GatedCapture {
+        io: Arc<Harness>,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl DesktopBackend for GatedCapture {
+        fn observe(
+            &self,
+            request: CaptureRequest,
+        ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.release.notified().await;
+                self.io.observe(request).await
+            })
+        }
+
+        fn apply(
+            &self,
+            id: u64,
+            primitive: Primitive,
+            token: tokio_util::sync::CancellationToken,
+        ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+            self.io.apply(id, primitive, token)
+        }
+
+        fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            DesktopBackend::events(self.io.as_ref())
+        }
+
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+            self.io.release_all_inputs()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            self.io.capabilities()
+        }
+    }
+
+    let io = duplex_harness();
+    let desktop = Arc::new(GatedCapture {
+        io: io.clone(),
+        started: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let control = start_control(
+        config(),
+        desktop.clone(),
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            brain: io.clone(),
+            speech: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: ModelCapabilities {
+                speech_input: true,
+                brain_audio_input: true,
+                ..Default::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let mic = io.microphones.lock().unwrap()[0].clone();
+    mic.unbounded_send(voiced_onset()).unwrap();
+    timeout(Duration::from_secs(2), desktop.started.notified())
+        .await
+        .unwrap();
+    // Mid-sentence speech arrives while prepare_brain is still capturing.
+    mic.unbounded_send(vec![9, 10]).unwrap();
+    mic.unbounded_send(vec![11, 12]).unwrap();
+    tokio::task::yield_now().await;
+    desktop.release.notify_one();
+    until_inputs(&io, 4).await;
+    {
+        let inputs = io.brain_inputs.lock().unwrap();
+        assert!(matches!(&inputs[0], BrainInput::Audio(_)));
+        assert!(matches!(&inputs[1], BrainInput::Observation { .. }));
+        assert!(matches!(&inputs[2], BrainInput::Audio(pcm) if pcm == &[9, 10]));
+        assert!(matches!(&inputs[3], BrainInput::Audio(pcm) if pcm == &[11, 12]));
+    }
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn persistent_voice_dialogue_streams_short_followups_without_reconnecting() {
+    let io = duplex_harness();
+    let control = start_control(
+        config(),
+        io.clone(),
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            brain: io.clone(),
+            speech: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: ModelCapabilities {
+                speech_input: true,
+                brain_audio_input: true,
+                persistent_dialogue: true,
+                ..Default::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+
+    // Persistent voice opens the Live dialogue immediately on listen() — even a
+    // short 20 ms Turn 1 utterance (< 300 ms SpeechOnset) streams straight to server VAD.
+    let mic = io.microphones.lock().unwrap()[0].clone();
+    assert_eq!(io.brains.lock().unwrap().len(), 1);
+    let (ctx, brain) = io.brains.lock().unwrap()[0].clone();
+    mic.unbounded_send(vec![1_000; 320]).unwrap();
+    until_inputs(&io, 1).await;
+    assert!(
+        matches!(&io.brain_inputs.lock().unwrap()[0], BrainInput::Audio(pcm) if pcm.len() == 320)
+    );
+
+    // Reply wakes state to Running; nudging the mouse while only talking/listening
+    // (no desktop job running) must NOT pause the persistent voice session.
+    brain
+        .unbounded_send(BrainEvent::TextDelta("Hello.".into()))
+        .unwrap();
+    until_state(&control, SessionState::Running).await;
+    io.physical(InputKind::Motion { dx: 80., dy: 40. });
+    tokio::task::yield_now().await;
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+
+    // Turn 1 finishes -> state becomes Listening, and the dialogue stays open!
+    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    until_state(&control, SessionState::Listening).await;
+    assert!(!ctx.cancellation_token.is_cancelled());
+    assert_eq!(io.brains.lock().unwrap().len(), 1);
+
+    // Short 20 ms follow-up utterance streams straight to the same persistent dialogue
+    // (alongside the async screen capture triggered on Turn 1 voice activity).
+    mic.unbounded_send(vec![900; 320]).unwrap();
+    until_inputs(&io, 3).await;
+    assert_eq!(io.brains.lock().unwrap().len(), 1);
+    assert!(
+        io.brain_inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|item| matches!(item, BrainInput::Observation { .. }))
+    );
+    assert!(
+        io.brain_inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|item| matches!(item, BrainInput::Audio(pcm) if pcm == &[900; 320]))
+    );
+
+    // Reply on Turn 2 wakes state back to Running, then finishes back to Listening.
+    brain
+        .unbounded_send(BrainEvent::TextDelta("Done.".into()))
+        .unwrap();
+    until_state(&control, SessionState::Running).await;
+    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    until_state(&control, SessionState::Listening).await;
+    assert!(!ctx.cancellation_token.is_cancelled());
+
+    // Reset rotates the session ID and opens a fresh persistent dialogue.
+    let before_reset = control.status().await.unwrap().session_id;
+    control.reset().await.unwrap();
+    let after_reset = control.status().await.unwrap();
+    assert_ne!(after_reset.session_id, before_reset);
+    assert_eq!(after_reset.state, SessionState::Listening);
+    assert!(ctx.cancellation_token.is_cancelled());
+    assert_eq!(io.brains.lock().unwrap().len(), 2);
+
+    // Stop retires the persistent dialogue cleanly.
+    control.stop().await.unwrap();
+    assert!(
+        io.brains.lock().unwrap()[1]
+            .0
+            .cancellation_token
+            .is_cancelled()
+    );
 }

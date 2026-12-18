@@ -64,6 +64,7 @@ fn profile(listener: &TcpListener, adapter: &str) -> ProfileConfig {
         endpoint: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
         thinking: None,
         reasoning_effort: None,
+        voice: None,
     }
 }
 
@@ -985,6 +986,7 @@ async fn gemini_live_reports_dns_failure_without_private_details() {
         endpoint: Some("wss://nonexistent.invalid.".into()),
         thinking: None,
         reasoning_effort: None,
+        voice: None,
     };
     let live = brain::build(&profile, Some("live-test")).unwrap();
     let ctx = Ctx {
@@ -3258,4 +3260,258 @@ async fn gemini_live_sends_text_immediately_when_no_screenshot_is_pending() {
     send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
     assert_eq!(events.try_next().await.unwrap(), Some(BrainEvent::Finished));
     drop(tx);
+}
+
+#[tokio::test]
+async fn gemini_live_reuses_warm_socket_across_turns_and_resumes_after_go_away() {
+    let listener = bind().await;
+    let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
+
+    // Turn 1: open with live channel, finish cleanly, then drop stream to park socket.
+    let (tx1, rx1) = unbounded();
+    tx1.unbounded_send(BrainInput::Text("first".into()))
+        .unwrap();
+    let mut events1 = live.open(context(), rx1.boxed());
+    let mut ws1 = tokio::select! {
+        event = events1.next() => panic!("unexpected event: {event:?}"),
+        ws = async {
+            let mut ws = accept_hdr_async(
+                accept_live_connection(&listener).await,
+                |_req: &WsRequest, res: WsResponse| Ok(res),
+            )
+            .await
+            .unwrap();
+            let setup = receive(&mut ws).await;
+            let setup = &setup["setup"];
+            assert!(setup["systemInstruction"]["parts"][0]["text"].is_string());
+            let vad = &setup["realtimeInputConfig"]["automaticActivityDetection"];
+            assert_eq!(vad["startOfSpeechSensitivity"], "START_SENSITIVITY_HIGH");
+            assert_eq!(vad["endOfSpeechSensitivity"], "END_SENSITIVITY_HIGH");
+            assert_eq!(vad["prefixPaddingMs"], 20);
+            assert_eq!(vad["silenceDurationMs"], 400);
+            assert!(setup["contextWindowCompression"]["slidingWindow"].is_object());
+            assert!(setup["sessionResumption"].is_object());
+            let decls = setup["tools"][0]["functionDeclarations"]
+                .as_array()
+                .unwrap();
+            assert!(decls.iter().all(|d| d["behavior"] == "NON_BLOCKING"));
+            send(&mut ws, json!({"setupComplete":{}})).await;
+            assert_eq!(receive(&mut ws).await["realtimeInput"]["text"], "first");
+            ws
+        } => ws,
+    };
+    send(
+        &mut ws1,
+        json!({"sessionResumptionUpdate":{"newHandle":"resume-tok-1","resumable":true}}),
+    )
+    .await;
+    send(&mut ws1, json!({"serverContent":{"turnComplete":true}})).await;
+    assert_eq!(
+        events1.try_next().await.unwrap(),
+        Some(BrainEvent::Finished)
+    );
+    // Dropping the stream while input stays open parks the healthy socket.
+    drop(events1);
+    drop(tx1);
+
+    // Turn 2: reuses the exact same WebSocket with no second connection.
+    let (tx2, rx2) = unbounded();
+    tx2.unbounded_send(BrainInput::Text("second".into()))
+        .unwrap();
+    let mut events2 = live.open(context(), rx2.boxed());
+    let server_turn2 = async {
+        assert_eq!(receive(&mut ws1).await["realtimeInput"]["text"], "second");
+        send(&mut ws1, json!({"goAway":{"timeLeft":"5s"}})).await;
+        send(&mut ws1, json!({"serverContent":{"turnComplete":true}})).await;
+    };
+    let (ev2, ()) = tokio::join!(events2.try_next(), server_turn2);
+    assert_eq!(ev2.unwrap(), Some(BrainEvent::Finished));
+    assert_no_live_connection(&listener).await;
+    drop(events2);
+    drop(tx2);
+
+    // Turn 3: after goAway, reconnects with the saved sessionResumption handle.
+    let (tx3, rx3) = unbounded();
+    tx3.unbounded_send(BrainInput::Text("third".into()))
+        .unwrap();
+    let mut events3 = live.open(context(), rx3.boxed());
+    let mut ws2 = tokio::select! {
+        event = events3.next() => panic!("unexpected event: {event:?}"),
+        ws = async {
+            let mut ws = accept_hdr_async(
+                accept_live_connection(&listener).await,
+                |_req: &WsRequest, res: WsResponse| Ok(res),
+            )
+            .await
+            .unwrap();
+            let setup = receive(&mut ws).await;
+            assert_eq!(setup["setup"]["sessionResumption"]["handle"], "resume-tok-1");
+            send(&mut ws, json!({"setupComplete":{}})).await;
+            assert_eq!(receive(&mut ws).await["realtimeInput"]["text"], "third");
+            ws
+        } => ws,
+    };
+    send(&mut ws2, json!({"serverContent":{"turnComplete":true}})).await;
+    assert_eq!(
+        events3.try_next().await.unwrap(),
+        Some(BrainEvent::Finished)
+    );
+    drop(events3);
+    drop(tx3);
+    live.close_idle(&context().session_id);
+}
+
+#[tokio::test]
+async fn gemini_live_background_thinking_sets_non_blocking_tools_and_waits_for_idle() {
+    let listener = bind().await;
+    let mut profile = live_profile(&listener);
+    profile.reasoning_effort = Some("low".into());
+    let live = brain::build(&profile, Some("live-test")).unwrap();
+    let (tx, rx) = unbounded();
+    tx.unbounded_send(BrainInput::Text("plan".into())).unwrap();
+    let mut events = live.open(context(), rx.boxed());
+    let mut ws = tokio::select! {
+        event = events.next() => panic!("unexpected event: {event:?}"),
+        ws = async {
+            let mut ws = accept_hdr_async(
+                accept_live_connection(&listener).await,
+                |_req: &WsRequest, res: WsResponse| Ok(res),
+            )
+            .await
+            .unwrap();
+            let setup = receive(&mut ws).await;
+            assert_eq!(
+                setup["setup"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                "LOW"
+            );
+            let decls = setup["setup"]["tools"][0]["functionDeclarations"]
+                .as_array()
+                .unwrap();
+            assert!(decls.iter().all(|d| d["behavior"] == "NON_BLOCKING"));
+            send(&mut ws, json!({"setupComplete":{}})).await;
+            assert_eq!(receive(&mut ws).await["realtimeInput"]["text"], "plan");
+            ws
+        } => ws,
+    };
+    // turnComplete with IN_PROGRESS must NOT finish the turn.
+    send(
+        &mut ws,
+        json!({"serverContent":{"turnComplete":true,"interactionStatus":"IN_PROGRESS"}}),
+    )
+    .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), events.next())
+            .await
+            .is_err(),
+        "IN_PROGRESS must not emit Finished"
+    );
+    send(
+        &mut ws,
+        json!({"serverContent":{"interactionStatus":"IDLE"}}),
+    )
+    .await;
+    assert_eq!(events.try_next().await.unwrap(), Some(BrainEvent::Finished));
+    drop(tx);
+}
+
+#[tokio::test]
+async fn gemini_live_warm_pre_connects_before_first_turn_and_close_idle_clears_it() {
+    let listener = bind().await;
+    let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
+    let session_id = context().session_id;
+    live.warm(&session_id);
+    let mut ws = live_server(&listener, true).await;
+    // Now open turn 1 — it must reuse the pre-warmed socket with no second accept.
+    let (tx, rx) = unbounded();
+    tx.unbounded_send(BrainInput::Text("hi".into())).unwrap();
+    let mut events = live.open(context(), rx.boxed());
+    let server = async {
+        assert_eq!(receive(&mut ws).await["realtimeInput"]["text"], "hi");
+        send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    };
+    let (ev, ()) = tokio::join!(events.try_next(), server);
+    assert_eq!(ev.unwrap(), Some(BrainEvent::Finished));
+    assert_no_live_connection(&listener).await;
+    drop(events);
+    drop(tx);
+    live.close_idle(&session_id);
+}
+
+#[tokio::test]
+async fn gemini_live_configures_voice_and_schedules_minimal_mode_tool_responses() {
+    let listener = bind().await;
+    let mut profile = live_profile(&listener);
+    profile.voice = Some("Puck".into());
+    let live = brain::build(&profile, Some("live-test")).unwrap();
+    let (tx, rx) = unbounded();
+    tx.unbounded_send(BrainInput::Text("go".into())).unwrap();
+    let mut events = live.open(context(), rx.boxed());
+    let mut ws = tokio::select! {
+        event = events.next() => panic!("unexpected event: {event:?}"),
+        ws = async {
+            let mut ws = accept_hdr_async(
+                accept_live_connection(&listener).await,
+                |_req: &WsRequest, res: WsResponse| Ok(res),
+            )
+            .await
+            .unwrap();
+            let setup = receive(&mut ws).await;
+            assert_eq!(
+                setup["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]
+                    ["voiceName"],
+                "Puck"
+            );
+            send(&mut ws, json!({"setupComplete":{}})).await;
+            assert_eq!(receive(&mut ws).await["realtimeInput"]["text"], "go");
+            ws
+        } => ws,
+    };
+    send(
+        &mut ws,
+        json!({"toolCall":{"functionCalls":[
+            {"id":"a","name":"wait","args":{"ms":1}},
+            {"id":"b","name":"inspect","args":{}}
+        ]}}),
+    )
+    .await;
+    assert!(events.try_next().await.unwrap().is_some());
+    assert!(events.try_next().await.unwrap().is_some());
+    tx.unbounded_send(tool_result("a")).unwrap();
+    tx.unbounded_send(tool_result("b")).unwrap();
+    let reply = tokio::select! {
+        event = events.next() => panic!("unexpected event before toolResponse: {event:?}"),
+        reply = receive(&mut ws) => reply,
+    };
+    let responses = reply["toolResponse"]["functionResponses"]
+        .as_array()
+        .unwrap();
+    assert_eq!(responses.len(), 2);
+    assert_eq!(responses[0]["scheduling"], "SILENT");
+    assert_eq!(responses[1]["scheduling"], "WHEN_IDLE");
+    // Simulate a fast tool response racing the calling turn's closing pair.
+    send(
+        &mut ws,
+        json!({"serverContent":{"generationComplete":true}}),
+    )
+    .await;
+    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    send(
+        &mut ws,
+        json!({"serverContent":{"outputTranscription":{"text":"Done."}}}),
+    )
+    .await;
+    send(
+        &mut ws,
+        json!({"serverContent":{"generationComplete":true}}),
+    )
+    .await;
+    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    assert_eq!(
+        events.try_next().await.unwrap(),
+        Some(BrainEvent::TextDelta("Done.".into()))
+    );
+    assert_eq!(events.try_next().await.unwrap(), Some(BrainEvent::Finished));
+    drop(events);
+    drop(tx);
+    live.close_idle(&context().session_id);
 }

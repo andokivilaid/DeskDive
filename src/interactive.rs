@@ -38,15 +38,32 @@ fn show(state: SessionState) {
     eprintln!("{text}");
 }
 
+fn needs_line_break(prev: Option<char>, delta: &str) -> bool {
+    let Some(prev) = prev else {
+        return false;
+    };
+    let Some(first) = delta.chars().next() else {
+        return false;
+    };
+    if prev.is_whitespace() || first.is_whitespace() {
+        return false;
+    }
+    if matches!(prev, '.' | '!' | '?') && first.is_alphanumeric() {
+        return true;
+    }
+    prev.is_lowercase() && first.is_uppercase() && delta.contains(' ')
+}
+
 pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), Error> {
     let mut events = control.events().await?;
     let mut lines = console()?;
     let state = control.status().await?.state;
     let mut eof = false;
     let mut writing = false;
+    let mut last_char: Option<char> = None;
     let mut failed = false;
     let mut pending = prompt.is_some();
-    eprintln!("Type a command, /resume or quit. {HINT_DOUBLE_ESC}.");
+    eprintln!("Type a command, /resume, /reset or quit. {HINT_DOUBLE_ESC}.");
     show(state);
     if state == SessionState::Terminated {
         return Ok(());
@@ -65,6 +82,7 @@ pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), 
                     if writing {
                         println!();
                         writing = false;
+                        last_char = None;
                     }
                     show(state);
                     if state == SessionState::Terminated {
@@ -76,9 +94,15 @@ pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), 
                 }
                 SessionEvent::Text(delta) => {
                     let mut stdout = io::stdout().lock();
+                    if writing && needs_line_break(last_char, &delta) {
+                        stdout.write_all(b"\n")?;
+                    }
                     stdout.write_all(delta.as_bytes())?;
                     stdout.flush()?;
-                    writing = true;
+                    if let Some(ch) = delta.chars().last() {
+                        last_char = Some(ch);
+                        writing = true;
+                    }
                 }
                 SessionEvent::Error(reason) => {
                     eprintln!("{reason}");
@@ -99,11 +123,21 @@ pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), 
                     break;
                 }
                 let resume = text == "/resume";
-                let result = if resume { control.resume().await } else { control.command(line).await };
+                let reset = matches!(text, "/reset" | "/clear");
+                let result = if resume {
+                    control.resume().await
+                } else if reset {
+                    control.reset().await
+                } else {
+                    control.command(line).await
+                };
                 match result {
                     Ok(()) => {
-                        pending |= !resume;
+                        pending |= !resume && !reset;
                         failed = false;
+                        if reset {
+                            eprintln!("Session reset.");
+                        }
                     }
                     Err(ControlError::Blocked(_)) => eprintln!("Use /resume after a pause or finish the current review."),
                     Err(error) => return Err(error.into()),

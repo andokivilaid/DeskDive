@@ -82,7 +82,7 @@ impl Drop for LinuxAudio {
 
 impl AudioBackend for LinuxAudio {
     fn capture_16k(&self) -> BoxStream<'static, Result<Pcm, AudioError>> {
-        let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
+        let (tx, rx) = mpsc::channel(CAPTURE_QUEUE_DEPTH);
         let program = self.arecord.clone();
         tokio::spawn(async move {
             if let Err(error) = capture(&program, &tx).await {

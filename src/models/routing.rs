@@ -137,6 +137,7 @@ impl ProfileConfig {
             api_key_env: None,
             thinking: None,
             reasoning_effort: None,
+            voice: None,
         }
     }
 
@@ -352,6 +353,7 @@ pub fn build_models(config: &RoutingConfig) -> Result<ModelBundle, ModelError> {
                 verify_route.profile.adapter.as_str(),
                 "disabled" | "os"
             ),
+            persistent_dialogue: brain_route.profile.adapter == "gemini-live",
         },
     })
 }

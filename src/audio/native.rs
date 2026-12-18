@@ -14,7 +14,7 @@ use cpal::{
     Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use super::{rate::Converter, *};
 
@@ -40,6 +40,7 @@ struct Player {
 struct Progress {
     packets: AtomicUsize,
     drain_ns: AtomicU64,
+    drained: Notify,
 }
 
 fn unavailable(error: impl ToString) -> AudioError {
@@ -65,7 +66,7 @@ macro_rules! build_stream {
 
 impl AudioBackend for CpalAudio {
     fn capture_16k(&self) -> BoxStream<'static, Result<Pcm, AudioError>> {
-        let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
+        let (tx, rx) = mpsc::channel(CAPTURE_QUEUE_DEPTH);
         tokio::spawn(async move {
             let (failed, mut errors) = mpsc::channel(1);
             let error = match microphone(tx.clone(), failed) {
@@ -125,7 +126,9 @@ impl AudioBackend for CpalAudio {
             output.generation += 1;
             // Destroy the stream, including callback-local samples, device
             // buffers and the receiver awaited by any blocked producers.
-            output.player = None;
+            if let Some(player) = output.player.take() {
+                player.progress.drained.notify_waiters();
+            }
             Ok(())
         })
     }
@@ -142,6 +145,37 @@ impl AudioBackend for CpalAudio {
                         || player.stream.now().as_nanos()
                             < u128::from(player.progress.drain_ns.load(Ordering::Acquire)))
             })
+    }
+
+    fn wait_playback_drained(&self) -> BoxFuture<'static, ()> {
+        let state = {
+            let output = self.output.lock().unwrap();
+            output.player.as_ref().and_then(|player| {
+                if player.error.borrow().is_some() {
+                    return None;
+                }
+                let packets = player.progress.packets.load(Ordering::Acquire);
+                let now_ns = player.stream.now().as_nanos();
+                let drain_ns = u128::from(player.progress.drain_ns.load(Ordering::Acquire));
+                let tail = drain_ns
+                    .checked_sub(now_ns)
+                    .map(|ns| Duration::from_nanos(ns.min(u128::from(u64::MAX)) as u64));
+                Some((player.progress.clone(), packets, tail))
+            })
+        };
+        Box::pin(async move {
+            let Some((progress, packets, tail)) = state else {
+                return;
+            };
+            if packets > 0 {
+                let notified = progress.drained.notified();
+                if progress.packets.load(Ordering::Acquire) > 0 {
+                    notified.await;
+                }
+            } else if let Some(delay) = tail {
+                tokio::time::sleep(delay).await;
+            }
+        })
     }
 }
 
@@ -266,11 +300,16 @@ fn output<T: SizedSample + FromSample<f32>>(
                     .drain_ns
                     .store(end.as_nanos() as u64, Ordering::Release);
             }
-            if completed > 0 {
-                progress.packets.fetch_sub(completed, Ordering::Release);
+            if completed > 0 && progress.packets.fetch_sub(completed, Ordering::AcqRel) == completed
+            {
+                progress.drained.notify_waiters();
             }
         },
         move |error| {
+            if error.kind() == cpal::ErrorKind::Xrun {
+                tracing::debug!("Ignoring transient audio playback xrun: {error}");
+                return;
+            }
             let _ = failed.send(Some(error.to_string()));
         },
         None,

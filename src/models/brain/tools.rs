@@ -112,7 +112,11 @@ pub(super) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         ),
         function(
             "key",
-            r#"Press a key chord. Supply separate key names, e.g. ["Ctrl","L"]."#,
+            if cfg!(target_os = "macos") {
+                r#"Press a key chord. Supply separate key names, e.g. ["Command","L"]."#
+            } else {
+                r#"Press a key chord. Supply separate key names, e.g. ["Ctrl","L"]."#
+            },
             json!({"chord":{"type":"array","items":string}}),
             &["chord"],
         ),

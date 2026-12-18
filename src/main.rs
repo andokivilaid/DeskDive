@@ -409,6 +409,23 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                     "No brain selected. Set DEEPSEEK_API_KEY or GEMINI_API_KEY, or choose a profile with --config."
                 );
             }
+            #[cfg(target_os = "macos")]
+            {
+                let caps = desktop.capabilities();
+                if !caps.capture || !caps.input_injection {
+                    let mut missing = Vec::new();
+                    if !caps.capture {
+                        missing.push("Screen Recording");
+                    }
+                    if !caps.input_injection {
+                        missing.push("Accessibility");
+                    }
+                    eprintln!(
+                        "macOS permissions missing ({}): enable this terminal/editor in System Settings > Privacy & Security, then restart it.",
+                        missing.join(" and ")
+                    );
+                }
+            }
             let control = session(desktop, models, headless, !text_only, hud).await?;
             let result = interactive::run(&control, prompt).await;
             control.stop().await?;

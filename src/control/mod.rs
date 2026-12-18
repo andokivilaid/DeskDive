@@ -244,6 +244,7 @@ enum Control {
     Cancel(u64, Reply<()>),
     BeginEdit(Reply<()>),
     Resume(Reply<()>),
+    Reset(Reply<()>),
 }
 
 enum Request {
@@ -346,6 +347,10 @@ impl ControlHandle {
 
     pub async fn resume(&self) -> Result<(), ControlError> {
         ask(&self.controls, Control::Resume).await
+    }
+
+    pub async fn reset(&self) -> Result<(), ControlError> {
+        ask(&self.controls, Control::Reset).await
     }
 
     pub async fn stop(&self) -> Result<(), ControlError> {

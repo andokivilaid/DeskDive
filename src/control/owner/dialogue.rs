@@ -44,12 +44,31 @@ impl BrainStep {
     }
 }
 
+const VOICE_ACTIVITY_RMS: f64 = 120.0;
+const REFRESH_OBSERVATION_TTL: Duration = Duration::from_secs(1);
+
+fn has_voice_energy(pcm: &[i16]) -> bool {
+    if pcm.is_empty() {
+        return false;
+    }
+    let energy: u64 = pcm
+        .iter()
+        .map(|&s| {
+            let x = i64::from(s);
+            (x * x) as u64
+        })
+        .sum();
+    let rms = (energy as f64 / pcm.len() as f64).sqrt();
+    rms >= VOICE_ACTIVITY_RMS
+}
+
 pub(super) struct Dialogue {
     events: stream::Peekable<stream::Fuse<Output<BrainEvent>>>,
     deferred: VecDeque<BrainStep>,
     pending_feedback: VecDeque<BrainInput>,
     pending_audio: VecDeque<Vec<i16>>,
     finishing: bool,
+    pub(super) idle_listening: bool,
     eof: bool,
     opening_generation: u64,
     pub deadline: Instant,
@@ -313,6 +332,8 @@ impl Owner {
     }
 
     pub(super) fn prepare_brain(&mut self, input: BrainInput, reply: Option<Reply<()>>) {
+        self.preparing_voice = matches!(input, BrainInput::Audio(_));
+        self.preparing_audio.clear();
         self.hud_command = match &input {
             BrainInput::Text(text) => Some(Arc::from(text.as_str())),
             _ => None,
@@ -348,6 +369,29 @@ impl Owner {
         ctx
     }
 
+    pub(super) fn open_idle_brain(&mut self) {
+        let (input, mut rx) = mpsc::channel(128);
+        let ctx = self.stream_context();
+        let cancel = ctx.cancellation_token.clone().drop_guard();
+        let events = self
+            .models
+            .brain
+            .open(ctx, stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed());
+        self.dialogue = Some(Dialogue {
+            input,
+            events: events.fuse().peekable(),
+            pending_feedback: VecDeque::new(),
+            pending_audio: VecDeque::new(),
+            finishing: false,
+            idle_listening: true,
+            eof: false,
+            deferred: VecDeque::new(),
+            opening_generation: self.status.generation_id,
+            _cancel: cancel,
+            deadline: Instant::now() + Duration::from_secs(u32::MAX.into()),
+        });
+    }
+
     pub(super) fn open_brain(&mut self, prompt: BrainInput) {
         let (input, mut rx) = mpsc::channel(128);
         let _ = input.try_send(prompt);
@@ -356,6 +400,13 @@ impl Owner {
                 observation,
                 scene_revision: self.status.scene_revision,
             });
+        }
+        let mut pending_audio = std::mem::take(&mut self.preparing_audio);
+        while let Ok(slot) = input.try_reserve() {
+            let Some(pcm) = pending_audio.pop_front() else {
+                break;
+            };
+            slot.send(BrainInput::Audio(pcm));
         }
         let ctx = self.stream_context();
         let cancel = ctx.cancellation_token.clone().drop_guard();
@@ -368,8 +419,9 @@ impl Owner {
             input,
             events: events.fuse().peekable(),
             pending_feedback: VecDeque::new(),
-            pending_audio: VecDeque::new(),
+            pending_audio,
             finishing: false,
+            idle_listening: false,
             eof: false,
             deferred: VecDeque::new(),
             opening_generation: self.status.generation_id,
@@ -489,6 +541,37 @@ impl Owner {
         }
     }
 
+    pub(super) fn push_live_observation(&mut self, observation: Observation) {
+        self.status.observation_id = Some(observation.observation_id);
+        self.last = Some(observation.clone());
+        if let Some(brain) = &mut self.dialogue
+            && !brain.eof
+            && !brain.input.is_closed()
+        {
+            brain.pending_feedback.push_back(BrainInput::Observation {
+                observation,
+                scene_revision: self.status.scene_revision,
+            });
+            brain.flush_input();
+        }
+    }
+
+    fn maybe_refresh_capture(&mut self) {
+        if !self.desktop.capabilities().capture || self.refresh_capture.is_some() {
+            return;
+        }
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|obs| obs.captured_at.elapsed() < REFRESH_OBSERVATION_TTL)
+        {
+            return;
+        }
+        let desktop = self.desktop.clone();
+        let request = self.capture_request.clone();
+        self.refresh_capture = Some(Box::pin(async move { desktop.observe(request).await }));
+    }
+
     pub(super) async fn brain_event(&mut self, step: Result<BrainStep, String>) {
         let event = match step {
             Ok(BrainStep::Event(event)) => event,
@@ -507,6 +590,31 @@ impl Owner {
                 return;
             }
         };
+        if self
+            .dialogue
+            .as_ref()
+            .is_some_and(|brain| brain.idle_listening)
+        {
+            match &event {
+                BrainEvent::Finished => {
+                    if self.dialogue.as_ref().is_some_and(|brain| brain.eof) {
+                        self.dialogue = None;
+                    }
+                    return;
+                }
+                BrainEvent::Interrupted => return,
+                BrainEvent::Audio(_) | BrainEvent::TextDelta(_) | BrainEvent::Update { .. } => {
+                    if let Some(brain) = &mut self.dialogue {
+                        brain.idle_listening = false;
+                        brain.deadline = Instant::now() + self.config.model_timeout;
+                    }
+                    self.status.state = Running;
+                    if !matches!(event, BrainEvent::Update { .. }) {
+                        let _ = self.present().await;
+                    }
+                }
+            }
+        }
         match event {
             BrainEvent::Update {
                 mut envelope,
@@ -590,6 +698,9 @@ impl Owner {
 
     pub(super) async fn finish_if_idle(&mut self) -> bool {
         if let Some(brain) = &self.dialogue {
+            if brain.idle_listening {
+                return false;
+            }
             if brain.pending_feedback.len() > MAX_PENDING_FEEDBACK {
                 self.brain_error("Too many pending responses").await;
                 return false;
@@ -606,7 +717,28 @@ impl Owner {
         if self.draining_audio() {
             return true;
         }
-        if self.dialogue.is_some() {
+        let keep_live = self.models.capabilities.persistent_dialogue
+            && self.models.capabilities.brain_audio_input
+            && self.speech.is_some()
+            && self
+                .dialogue
+                .as_ref()
+                .is_some_and(|brain| !brain.eof && !brain.input.is_closed());
+        if keep_live {
+            // Keep the live duplex WebSocket open across turns so follow-up speech
+            // streams straight to server VAD with zero reconnect or onset delay.
+            self.partial(String::new());
+            self.repeats.reset();
+            self.active_command = None;
+            self.hud_command = None;
+            self.review_observation = None;
+            self.status.generation_id += 1;
+            if let Some(brain) = &mut self.dialogue {
+                brain.finishing = false;
+                brain.idle_listening = true;
+                brain.deadline = Instant::now() + Duration::from_secs(u32::MAX.into());
+            }
+        } else if self.dialogue.is_some() {
             // The recognizer owns the next utterance, even as the old turn ends.
             let microphone = self.speech.take();
             self.retire_generation();
@@ -664,6 +796,15 @@ impl Owner {
         if self.status.state == Ready {
             self.status.state = Listening;
         }
+        if duplex {
+            if self.models.capabilities.persistent_dialogue && self.dialogue.is_none() {
+                // Connect immediately so Turn 1 streams straight to Gemini server
+                // VAD with zero local 300 ms SpeechOnset gate.
+                self.open_idle_brain();
+            } else {
+                self.models.brain.warm(&self.status.session_id);
+            }
+        }
     }
 
     pub(super) fn partial(&mut self, text: String) {
@@ -686,6 +827,7 @@ impl Owner {
                     return;
                 }
                 if self.status.state == Running
+                    || self.dialogue.is_some()
                     || (self.desktop.capabilities().capture && instant::parse(&text).is_some())
                 {
                     self.command(text, None).await;
@@ -699,15 +841,31 @@ impl Owner {
                     && self.playback.is_none()
                     && !audio_playing
                     && let Some(brain) = &mut self.dialogue
+                    && !brain.idle_listening
                     && brain.finished_now()
                 {
                     brain.finishing = true;
                     let _ = self.finish_if_idle().await;
                 }
-                if let Some(brain) = &mut self.dialogue
-                    && !brain.eof
-                {
-                    brain.send_audio(pcm);
+                if self.dialogue.as_ref().is_some_and(|brain| !brain.eof) {
+                    let idle_speech = self
+                        .dialogue
+                        .as_ref()
+                        .is_some_and(|brain| brain.idle_listening)
+                        && has_voice_energy(&pcm);
+                    if let Some(brain) = &mut self.dialogue {
+                        brain.send_audio(pcm);
+                    }
+                    if idle_speech {
+                        self.maybe_refresh_capture();
+                    }
+                    return;
+                }
+                if self.preparing_voice {
+                    if self.preparing_audio.len() == MAX_PENDING_AUDIO {
+                        self.preparing_audio.pop_front();
+                    }
+                    self.preparing_audio.push_back(pcm);
                     return;
                 }
                 let gate = &mut self.speech.as_mut().unwrap().onset;

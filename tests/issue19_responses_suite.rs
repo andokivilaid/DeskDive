@@ -70,6 +70,7 @@ fn profile(listener: &TcpListener) -> ProfileConfig {
         api_key_env: None,
         thinking: None,
         reasoning_effort: None,
+        voice: None,
     }
 }
 
