@@ -27,6 +27,8 @@ Unsolicited badge-only edits, drive-by repo-wide formatting sweeps, speculative 
 
 Use [GitHub Discussions](https://github.com/lymvista/DeskDive/discussions) for installation questions, routing configs, and local model setups instead of opening an issue.
 
+Community expectations are in the [Code of Conduct](CODE_OF_CONDUCT.md).
+
 ## AI-assisted contributions
 
 **AI-assisted and AI-written code is welcome.** DeskDive evaluates contributions by correctness, scope, and verification, not by which editor or model helped write the patch.
